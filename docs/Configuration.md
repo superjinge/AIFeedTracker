@@ -38,13 +38,28 @@ cp data/bilibili_creators.json.example data/bilibili_creators.json
 
 ## 3) `data/` 里的两个配置文件
 
-### `data/feishu_channels.json`
+### `data/feishu_channels.json`（通用通知通道注册表）
 
-- 推荐使用 `app:*` 通道
-- 也支持 `webhook:*`
-- 推荐组合：`defaults.content = app:default`，`defaults.alert = webhook:alerts`
+支持飞书与 Telegram 混用或纯 Telegram 独立运行（环境变量优先 `CHANNELS_CONFIG`，回退 `FEISHU_CHANNELS_CONFIG`）：
 
-`apps.<name>` 里最关键的字段：`app_id`、`app_secret`、`receive_id_type`、`receive_id`。
+- 飞书通道：`app:<name>`（推荐）与 `webhook:<name>`
+- Telegram 通道：`telegram:<name>`，以及 `telegram:<name>#<thread_id>`（按单个超级群的 Forum Topic ID 分区推送）
+- `defaults.content`、`defaults.alert` 以及创作者的 `channels`（兼容 `feishu_channel` / `channel`）均支持单字符串或字符串数组（实现同时并推到多个目标，例如 `["telegram:default", "app:default"]`）
+
+`apps.<name>` 最关键字段：`app_id`、`app_secret`、`receive_id_type`、`receive_id`。
+`telegram.<name>` 最关键字段：`bot_token`、`chat_id`，可选 `message_thread_id`、`proxy`、`api_base`、`disable_notification`、`secret_header_name`、`secret_header_value`。
+
+#### 纯 Telegram 极简配置（可不建 `feishu_channels.json`）
+
+如果只想用 Telegram 推送（可选配合后端无头写入飞书知识库），无需配置 `FEISHU_TEMPLATE_ID` 或创建 `data/feishu_channels.json`，直接在 `.env` 填写：
+
+- `TELEGRAM_BOT_TOKEN`、`TELEGRAM_CHAT_ID`（必填）
+- `TELEGRAM_THREAD_ID`（可选：默认内容话题 ID）
+- `TELEGRAM_ALERT_CHAT_ID`、`TELEGRAM_ALERT_THREAD_ID`（可选：系统告警独立群/话题）
+- `TELEGRAM_PROXY`（可选：HTTP/HTTPS 代理，仅用于访问 Telegram API，不影响 B 站图片下载）
+- `TELEGRAM_API_BASE_URL`、`TELEGRAM_API_SECRET_HEADER`、`TELEGRAM_API_SECRET_VALUE`（可选：反代地址与鉴权头）
+
+> 推荐组合（方案 B1）：`defaults.content = "telegram:default"` + 开启 `FEISHU_DOCS_ENABLED=true`。日常在原生 Telegram 收图文卡片、折叠时间线与 `[📖 飞书知识库]` 按钮，电脑端无需常驻飞书客户端，精读长文时点击按钮在浏览器打开飞书文档即可。
 
 ### `data/bilibili_creators.json`
 
@@ -53,7 +68,7 @@ cp data/bilibili_creators.json.example data/bilibili_creators.json
 - `uid`
 - `name`
 
-可选字段：`crons`、`check_interval`、`feishu_channel`。
+可选字段：`crons`、`check_interval`、`feishu_channel` / `channel` / `channels`（支持字符串或数组，如 `["telegram:default#12"]`）。
 
 ## 4) 可选能力 A：ASR 回退（高级）
 

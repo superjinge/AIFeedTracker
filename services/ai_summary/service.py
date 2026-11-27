@@ -37,6 +37,7 @@ class AISummaryService:
         user_data_dir: str = "./browser_data",
         chrome_path: str = None,
         feishu_bot=None,
+        notifier=None,
     ):
         """
         初始化AI总结服务
@@ -46,9 +47,10 @@ class AISummaryService:
             timeout: 兼容参数，实际不使用
             user_data_dir: 兼容参数，实际不使用
             chrome_path: 兼容参数，实际不使用
-            feishu_bot: 飞书机器人实例（用于发送通知）
+            feishu_bot: 通知器实例（向后兼容旧参数名）
+            notifier: 通知器实例（优先于 feishu_bot）
         """
-        self.feishu_bot = feishu_bot
+        self.feishu_bot = notifier if notifier is not None else feishu_bot
         self.logger = logging.getLogger(f"{__name__}.{self.__class__.__name__}")
 
         # 初始化子服务
@@ -81,6 +83,14 @@ class AISummaryService:
         except Exception as e:
             self.logger.error(f"AI总结服务初始化失败: {e}")
             raise
+
+    @property
+    def notifier(self):
+        return getattr(self, "feishu_bot", None)
+
+    @notifier.setter
+    def notifier(self, value) -> None:
+        self.feishu_bot = value
 
     def _should_use_local_asr(self, error_type) -> bool:
         return self.local_asr_enabled and error_type == SubtitleErrorType.NO_SUBTITLE

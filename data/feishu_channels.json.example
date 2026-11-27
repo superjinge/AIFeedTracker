@@ -26,5 +26,17 @@
       "url": "https://open.feishu.cn/open-apis/bot/v2/hook/REPLACE_ME",
       "secret": ""
     }
+  },
+  "telegram": {
+    "default": {
+      "bot_token": "REPLACE_ME",
+      "chat_id": "-1001234567890",
+      "message_thread_id": null
+    },
+    "alerts": {
+      "bot_token": "REPLACE_ME",
+      "chat_id": "-1001234567890",
+      "message_thread_id": null
+    }
   }
 }

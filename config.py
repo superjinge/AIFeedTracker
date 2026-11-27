@@ -37,10 +37,13 @@ FEISHU_TEMPLATE_VERSION = os.getenv("FEISHU_TEMPLATE_VERSION", "1.0.0")
 FEISHU_APP_ID = os.getenv("app_id", "")
 FEISHU_APP_SECRET = os.getenv("app_secret", "")
 
-# 通道注册表配置文件路径（默认 data/feishu_channels.json）
-FEISHU_CHANNELS_CONFIG = os.getenv(
-    "FEISHU_CHANNELS_CONFIG", str(project_root / "data" / "feishu_channels.json")
-)
+# 通道注册表配置文件路径（优先 CHANNELS_CONFIG，回退 FEISHU_CHANNELS_CONFIG，默认 data/feishu_channels.json）
+FEISHU_CHANNELS_CONFIG = (
+    os.getenv("FEISHU_CHANNELS_CONFIG") or ""
+).strip() or str(project_root / "data" / "feishu_channels.json")
+CHANNELS_CONFIG = (
+    os.getenv("CHANNELS_CONFIG") or ""
+).strip() or FEISHU_CHANNELS_CONFIG
 
 # B站配置
 BILIBILI_CONFIG = {
@@ -90,6 +93,29 @@ def _get_env_int(name: str, default: int) -> int:
     if value is None or value == "":
         return default
     return int(value)
+
+
+def _get_env_optional_int(name: str) -> Optional[int]:
+    value = (os.getenv(name) or "").strip()
+    if not value:
+        return None
+    return int(value)
+
+
+# ============================================
+# Telegram 通知配置（可选；可作为纯环境变量兜底或全局代理/反代默认值）
+# ============================================
+TELEGRAM_BOT_TOKEN = (os.getenv("TELEGRAM_BOT_TOKEN") or "").strip()
+TELEGRAM_CHAT_ID = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
+TELEGRAM_THREAD_ID: Optional[int] = _get_env_optional_int("TELEGRAM_THREAD_ID")
+TELEGRAM_ALERT_CHAT_ID = (os.getenv("TELEGRAM_ALERT_CHAT_ID") or "").strip()
+TELEGRAM_ALERT_THREAD_ID: Optional[int] = _get_env_optional_int(
+    "TELEGRAM_ALERT_THREAD_ID"
+)
+TELEGRAM_PROXY = (os.getenv("TELEGRAM_PROXY") or "").strip()
+TELEGRAM_API_BASE_URL = (os.getenv("TELEGRAM_API_BASE_URL") or "").strip()
+TELEGRAM_API_SECRET_HEADER = (os.getenv("TELEGRAM_API_SECRET_HEADER") or "").strip()
+TELEGRAM_API_SECRET_VALUE = (os.getenv("TELEGRAM_API_SECRET_VALUE") or "").strip()
 
 
 def load_local_asr_config() -> dict:
@@ -277,16 +303,97 @@ if _AUTH_OVERLAY:
     apply_bilibili_config(_AUTH_OVERLAY)
 
 
+def _is_placeholder_value(value: str) -> bool:
+    s = (value or "").strip()
+    if not s:
+        return False
+    upper = s.upper()
+    return "REPLACE_ME" in upper or upper in {
+        "YOUR_BOT_TOKEN",
+        "YOUR-TELEGRAM-BOT-TOKEN",
+    }
+
+
+def _inspect_channels_file(path: Path) -> tuple[bool, bool]:
+    """检查通道配置文件中是否包含有效的飞书或 Telegram 通道定义。"""
+    if not path.exists():
+        return False, False
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            raw = json.load(f)
+    except Exception:
+        return False, False
+    if not isinstance(raw, dict):
+        return False, False
+
+    has_feishu = False
+    webhooks = raw.get("webhooks")
+    if isinstance(webhooks, dict):
+        for cfg in webhooks.values():
+            if isinstance(cfg, dict) and str(cfg.get("url") or "").strip():
+                has_feishu = True
+                break
+    if not has_feishu:
+        apps = raw.get("apps")
+        if isinstance(apps, dict):
+            for cfg in apps.values():
+                if (
+                    isinstance(cfg, dict)
+                    and str(cfg.get("app_id") or "").strip()
+                    and str(cfg.get("app_secret") or "").strip()
+                    and str(cfg.get("receive_id") or "").strip()
+                    and str(cfg.get("receive_id_type") or "").strip()
+                ):
+                    has_feishu = True
+                    break
+
+    has_telegram = False
+    telegram_section = raw.get("telegram")
+    if isinstance(telegram_section, dict):
+        env_token = "" if _is_placeholder_value(TELEGRAM_BOT_TOKEN) else TELEGRAM_BOT_TOKEN
+        for cfg in telegram_section.values():
+            if not isinstance(cfg, dict):
+                continue
+            raw_token = str(cfg.get("bot_token") or "").strip()
+            if _is_placeholder_value(raw_token):
+                continue
+            token = raw_token or env_token
+            chat_id = str(cfg.get("chat_id") or "").strip()
+            if (
+                token
+                and chat_id
+                and not _is_placeholder_value(token)
+                and not _is_placeholder_value(chat_id)
+            ):
+                has_telegram = True
+                break
+
+    return has_feishu, has_telegram
+
+
 def get_config_status() -> dict:
     """获取配置状态，用于诊断"""
-    feishu_channels_exists = Path(FEISHU_CHANNELS_CONFIG).exists()
+    channels_path = Path(CHANNELS_CONFIG)
+    channels_exists = channels_path.exists()
+    has_feishu_file, has_telegram_file = _inspect_channels_file(channels_path)
+    feishu_template_ok = bool(
+        FEISHU_TEMPLATE_ID and FEISHU_TEMPLATE_ID != "YOUR_TEMPLATE_ID"
+    )
+    feishu_configured = bool(has_feishu_file and feishu_template_ok)
+    telegram_env_ok = bool(
+        TELEGRAM_BOT_TOKEN
+        and TELEGRAM_CHAT_ID
+        and not _is_placeholder_value(TELEGRAM_BOT_TOKEN)
+        and not _is_placeholder_value(TELEGRAM_CHAT_ID)
+    )
+    telegram_configured = (
+        has_telegram_file if channels_exists else telegram_env_ok
+    )
     return {
         "env_file_exists": env_file.exists(),
-        "feishu_configured": bool(
-            feishu_channels_exists
-            and FEISHU_TEMPLATE_ID
-            and FEISHU_TEMPLATE_ID != "YOUR_TEMPLATE_ID"
-        ),
+        "feishu_configured": feishu_configured,
+        "telegram_configured": telegram_configured,
+        "notification_configured": bool(feishu_configured or telegram_configured),
         "bilibili_configured": bool(BILIBILI_CONFIG["SESSDATA"]),
         "cookie_available": bool(build_bilibili_cookie()),
     }

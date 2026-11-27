@@ -23,9 +23,11 @@ class TestRepoPublicExamples(unittest.TestCase):
         self.assertIn("defaults", data)
         self.assertIn("webhooks", data)
         self.assertIn("apps", data)
-        self.assertEqual(set(data), {"defaults", "apps", "webhooks"})
+        self.assertIn("telegram", data)
+        self.assertEqual(set(data), {"defaults", "apps", "webhooks", "telegram"})
         self.assertEqual(data["defaults"]["content"], "app:default")
         self.assertEqual(data["apps"]["default"]["receive_id_type"], "chat_id")
+        self.assertEqual(data["telegram"]["default"]["bot_token"], "REPLACE_ME")
 
     def test_env_example_mentions_public_local_asr_boundary(self):
         content = Path("env.example").read_text(encoding="utf-8")

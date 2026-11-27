@@ -63,11 +63,13 @@ class FeishuBot:
         "ERROR": "❌",
     }
 
-    def __init__(self):
+    def __init__(self, registry: Optional[FeishuChannelRegistry] = None):
         self.logger = logging.getLogger(f"{__name__}.{self.__class__.__name__}")
         self.template_id = FEISHU_TEMPLATE_ID
         self.template_version_name = FEISHU_TEMPLATE_VERSION
-        self.registry = FeishuChannelRegistry.load()
+        self.registry = (
+            registry if registry is not None else FeishuChannelRegistry.load()
+        )
 
         # 用于图片上传的应用配置（从 .env 读取）
         self._image_upload_app_cfg: Optional[Dict[str, str]] = None
@@ -78,7 +80,9 @@ class FeishuBot:
             }
             self.logger.info("已配置飞书应用凭证，图片上传功能可用")
 
-        if not self.template_id or self.template_id == "YOUR_TEMPLATE_ID":
+        if self.registry.has_feishu_channels() and (
+            not self.template_id or self.template_id == "YOUR_TEMPLATE_ID"
+        ):
             self.logger.warning("未配置 FEISHU_TEMPLATE_ID：模板卡片将无法发送")
 
     @staticmethod
@@ -486,16 +490,20 @@ class FeishuBot:
             return False
 
     async def send_system_notification(
-        self, level: str, title: str, content: str
+        self,
+        level: str,
+        title: str,
+        content: str,
+        channel: Optional[str] = None,
     ) -> bool:
-        """发送告警通知（走 defaults.alert）。"""
+        """发送告警通知（默认走 defaults.alert，可指定飞书通道）。"""
 
         emoji = self.LEVEL_EMOJI.get(level, "📢")
         ts = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         markdown = f"**{emoji} {level}**\n\n**{title}**\n\n{content}\n\n---\n时间: {ts}"
 
         try:
-            ch_type, ch_name, cfg = self._get_channel("alert", None)
+            ch_type, ch_name, cfg = self._get_channel("alert", channel)
             card = self._build_template_card(
                 influencer="系统通知",
                 platform="AIFeedTracker",

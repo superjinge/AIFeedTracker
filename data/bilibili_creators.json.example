@@ -21,5 +21,16 @@
     "latency_tier": "realtime",
     "_summarize_mode说明": "immediate=检测到即总结（默认）；deferred=进入按小时批量队列（适合复盘/总结类）",
     "summarize_mode": "immediate"
+  },
+  {
+    "uid": 987654,
+    "name": "Telegram 话题分区示例博主",
+    "platform": "bilibili",
+    "_channels说明": "支持单字符串或数组并推；telegram:<name>#<thread_id> 可为单博主指定超级群 Forum Topic ID",
+    "channels": [
+      "telegram:default#12"
+    ],
+    "latency_tier": "normal",
+    "summarize_mode": "immediate"
   }
 ]

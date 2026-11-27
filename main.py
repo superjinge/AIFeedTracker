@@ -17,8 +17,9 @@ from config import get_config_status
 
 # 导入基础配置
 from logging_config import configure_logging
-from services import FeishuBot, MonitorService
+from services import MonitorService
 from services.feishu_docs import FeishuDocsService
+from services.notifier import NotificationRouter
 
 # 导入服务模块
 from services.ai_summary import AISummaryService
@@ -27,7 +28,7 @@ from services.ai_summary import AISummaryService
 class AIVideoBot:
     """AI视频机器人主类
 
-    整合飞书机器人、AI视频总结服务和B站动态监控功能
+    整合多通道通知路由（飞书/Telegram）、AI视频总结服务和B站动态监控功能
     """
 
     def __init__(self):
@@ -40,8 +41,9 @@ class AIVideoBot:
         self._log_config_status(config_status)
 
         # 初始化服务
-        self.feishu_bot = FeishuBot()
-        self.ai_service = AISummaryService(feishu_bot=self.feishu_bot)  # 使用AI总结服务
+        self.notifier = NotificationRouter()
+        self.feishu_bot = self.notifier  # 向后兼容旧属性名
+        self.ai_service = AISummaryService(notifier=self.notifier)  # 使用AI总结服务
         self.feishu_docs_service = FeishuDocsService()
 
         self.logger.info("AI视频机器人初始化完成")
@@ -49,14 +51,21 @@ class AIVideoBot:
     async def send_startup_notification(self):
         """发送启动通知"""
         try:
+            channels_desc = []
+            if self.notifier.registry.has_feishu_channels():
+                channels_desc.append("飞书")
+            if self.notifier.registry.has_telegram_channels():
+                channels_desc.append("Telegram")
+            channel_summary = " + ".join(channels_desc) if channels_desc else "未配置"
+
             content = "机器人已成功启动\n\n"
             content += "**初始化状态:**\n"
-            content += "- 飞书机器人: ✅\n"
+            content += f"- 通知通道: ✅ ({channel_summary})\n"
             content += "- AI总结服务: ✅\n"
             content += "- 监控服务: 待启动"
 
-            await self.feishu_bot.send_system_notification(
-                self.feishu_bot.LEVEL_INFO, "机器人启动成功", content
+            await self.notifier.send_system_notification(
+                self.notifier.LEVEL_INFO, "机器人启动成功", content
             )
         except Exception as e:
             self.logger.warning(f"发送启动通知失败: {e}")
@@ -68,8 +77,8 @@ class AIVideoBot:
             emoji = "✅" if value else "❌"
             self.logger.info(f"  {emoji} {key}: {value}")
 
-        if not status["feishu_configured"]:
-            self.logger.warning("飞书应用未配置，将使用Mock模式")
+        if not status.get("notification_configured", status.get("feishu_configured")):
+            self.logger.warning("未配置任何通知通道（飞书/Telegram），推送通知将不可用")
         if not status["bilibili_configured"]:
             self.logger.warning("B站认证未配置，部分功能可能受限")
 
@@ -141,7 +150,7 @@ class AIVideoBot:
 
             # 创建监控服务
             monitor_service = MonitorService(
-                feishu_bot=self.feishu_bot,
+                notifier=self.notifier,
                 summarizer=self.ai_service,
                 feishu_docs_service=self.feishu_docs_service,
             )
@@ -194,7 +203,8 @@ class AIVideoBot:
     async def cleanup(self):
         """清理资源"""
         try:
-            # AI总结服务不需要清理浏览器资源
+            if getattr(self, "notifier", None) and hasattr(self.notifier, "close"):
+                await self.notifier.close()
             self.logger.info("资源清理完成")
         except Exception as e:
             self.logger.warning(f"资源清理警告: {e}")
@@ -324,9 +334,8 @@ async def main():
         except Exception:
             pass
     finally:
-        # 只在测试模式或一次性检查模式下立即清理资源
-        if args.mode == "test" or args.once:
-            await bot.cleanup()
+        # 退出前关闭底层通知客户端会话等资源
+        await bot.cleanup()
 
 
 def run() -> None:

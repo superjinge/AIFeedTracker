@@ -117,7 +117,10 @@ class Creator:
     comment_poll_interval_seconds: int = 600  # 视频/动态评论轮询间隔（秒）
     comment_poll_window_seconds: int = 24 * 3600  # 评论轮询窗口（秒）
     feishu_channel: Optional[str] = (
-        None  # 可选：指定此创作者消息推送通道（例如 webhook:group1）
+        None  # 可选：指定此创作者消息推送通道（例如 webhook:group1 / telegram:default#12）
+    )
+    channels: Optional[List[str]] = (
+        None  # 可选：多通道列表（支持同时推送到飞书与 Telegram）
     )
 
     # 可选：使用 cron 表达式（5段）定义运行时间；支持多个表达式
@@ -341,17 +344,19 @@ class MonitorService:
         summarizer=None,
         feishu_docs_service: Optional[FeishuDocsService] = None,
         cookie: Optional[str] = None,
+        notifier=None,
     ):
         """
         初始化监控服务
 
         Args:
-            feishu_bot: 飞书机器人实例
+            feishu_bot: 通知器实例（向后兼容旧参数名）
             summarizer: AI总结服务实例
             feishu_docs_service: 飞书文档知识库服务实例
             cookie: 兼容旧参数（已不再使用，凭证改由 bilibili-api-python 管理）
+            notifier: 统一通知路由器实例（优先于 feishu_bot）
         """
-        self.feishu_bot = feishu_bot
+        self.feishu_bot = notifier if notifier is not None else feishu_bot
         self.summarizer = summarizer
         self.feishu_docs_service = feishu_docs_service
         self.cookie = cookie
@@ -505,8 +510,41 @@ class MonitorService:
         hour = self._get_current_local_hour()
         return hour >= self._QR_QUIET_HOURS_START or hour < self._QR_QUIET_HOURS_END
 
+    @property
+    def notifier(self):
+        return getattr(self, "feishu_bot", None)
+
+    @notifier.setter
+    def notifier(self, value) -> None:
+        self.feishu_bot = value
+
+    @staticmethod
+    def _resolve_creator_channel(creator: Any) -> Any:
+        channels = getattr(creator, "channels", None)
+        if channels:
+            return channels
+        return getattr(creator, "feishu_channel", None)
+
+    @staticmethod
+    def _extract_video_cover_url(item: Dict[str, Any]) -> Optional[str]:
+        dynamic = item.get("modules", {}).get("module_dynamic", {})
+        major = dynamic.get("major", {})
+        if not isinstance(major, dict):
+            return None
+        archive = major.get("archive", {})
+        if not isinstance(archive, dict):
+            return None
+        cover = archive.get("cover")
+        if isinstance(cover, str) and cover.strip():
+            cover = cover.strip()
+            if cover.startswith("//"):
+                cover = "https:" + cover
+            return cover
+        return None
+
     async def _dispatch_qr_login_notification(self, reason: str) -> None:
-        if not self.feishu_bot:
+        notifier = self.notifier
+        if not notifier:
             return
 
         qr_path = None
@@ -518,9 +556,26 @@ class MonitorService:
         except Exception as e:
             self.logger.error(f"生成二维码失败: {e}")
 
+        qr_exists = bool(qr_path and Path(qr_path).exists())
+
+        if getattr(notifier, "supports_rich_payload", False):
+            content = "检测到B站登录已失效，需要扫码重新登录。"
+            if reason:
+                content += f"\n\n**原因**: {reason}"
+            if not qr_exists:
+                content += "\n\n⚠️ 二维码生成失败，请手动重新登录。"
+
+            await notifier.send_system_notification(
+                notifier.LEVEL_WARNING,
+                "B站登录过期，需要扫码",
+                content,
+                local_image_path=qr_path if qr_exists else None,
+            )
+            return
+
         image_key = None
-        if qr_path and Path(qr_path).exists():
-            image_key = await self.feishu_bot.upload_local_image(qr_path)
+        if qr_exists and qr_path:
+            image_key = await notifier.upload_local_image(qr_path)
 
         content = "检测到B站登录已失效，需要扫码重新登录。"
         if reason:
@@ -533,8 +588,8 @@ class MonitorService:
         else:
             content += "\n\n⚠️ 二维码生成失败，请手动重新登录。"
 
-        await self.feishu_bot.send_system_notification(
-            self.feishu_bot.LEVEL_WARNING,
+        await notifier.send_system_notification(
+            notifier.LEVEL_WARNING,
             "B站登录过期，需要扫码",
             content,
         )
@@ -1014,7 +1069,7 @@ class MonitorService:
                 if pinned is None:
                     continue
                 try:
-                    await self._push_pinned_comment_update(
+                    sent = await self._push_pinned_comment_update(
                         creator=creator,
                         item=it,
                         pinned_comment=pinned,
@@ -1022,6 +1077,11 @@ class MonitorService:
                 except PushQuietActive:
                     self.logger.info("推送静默开始，置顶评论留到结束后再发")
                     break
+                if sent is False:
+                    self.logger.warning(
+                        f"{creator.name} 置顶评论推送失败，保留指纹等待下次重试"
+                    )
+                    continue
                 self.state.set_pinned_comment_fingerprint(creator.uid, dynamic_id, fp)
                 changed = True
                 continue
@@ -1339,19 +1399,36 @@ class MonitorService:
                     comment_section += reply_context
                 comment_section += f"**评论 {idx}:**\n\n{comment_text}\n\n"
 
-            if self.feishu_bot:
+            notifier = self.notifier
+            if notifier:
                 try:
                     self._ensure_content_push_allowed()
                 except PushQuietActive:
                     self.logger.info("推送静默开始，评论留到结束后再发")
                     break
-                await self.feishu_bot.send_card_message(
-                    creator.name,
-                    "哔哩哔哩",
-                    comment_section,
-                    channel=creator.feishu_channel,
-                    addition_title="博主新评论",
-                )
+                target_channel = self._resolve_creator_channel(creator)
+                if getattr(notifier, "supports_rich_payload", False):
+                    send_result = await notifier.send_card_message(
+                        creator.name,
+                        "哔哩哔哩",
+                        comment_section,
+                        channel=target_channel,
+                        addition_title="博主新评论",
+                        links=[("📄 原动态", url)],
+                    )
+                else:
+                    send_result = await notifier.send_card_message(
+                        creator.name,
+                        "哔哩哔哩",
+                        comment_section,
+                        channel=target_channel,
+                        addition_title="博主新评论",
+                    )
+                if send_result is False:
+                    self.logger.warning(
+                        f"{creator.name} 博主新评论推送失败，保留游标等待下次重试"
+                    )
+                    continue
                 pushed = True
 
             if newest_rpid:
@@ -1365,9 +1442,10 @@ class MonitorService:
 
     async def _push_pinned_comment_update(
         self, creator: Creator, item: Dict[str, Any], pinned_comment: Dict[str, Any]
-    ) -> None:
-        if not self.feishu_bot or not self.comment_fetcher:
-            return
+    ) -> bool:
+        notifier = self.notifier
+        if not notifier or not self.comment_fetcher:
+            return True
 
         did = str(item.get("id_str") or item.get("id"))
         url = self.DYNAMIC_PC_URL.format(dynamic_id=did)
@@ -1396,13 +1474,25 @@ class MonitorService:
         )
 
         self._ensure_content_push_allowed()
-        await self.feishu_bot.send_card_message(
-            creator.name,
-            "哔哩哔哩",
-            markdown_content,
-            channel=creator.feishu_channel,
-            addition_title="置顶评论更新",
-        )
+        target_channel = self._resolve_creator_channel(creator)
+        if getattr(notifier, "supports_rich_payload", False):
+            send_result = await notifier.send_card_message(
+                creator.name,
+                "哔哩哔哩",
+                markdown_content,
+                channel=target_channel,
+                addition_title="置顶评论更新",
+                links=[("📄 原动态", url)],
+            )
+        else:
+            send_result = await notifier.send_card_message(
+                creator.name,
+                "哔哩哔哩",
+                markdown_content,
+                channel=target_channel,
+                addition_title="置顶评论更新",
+            )
+        return send_result is not False
 
     @staticmethod
     def _parse_orig_dynamic(item: Dict[str, Any]) -> Optional[str]:
@@ -1943,9 +2033,16 @@ class MonitorService:
         new_items.reverse()  # 按时间正序派发（旧→新）
         newest_sent = None
         quiet_stopped = False
+        delivery_failed = False
         for item in new_items:
             try:
-                await self._process_dynamic_item(item, creator)
+                sent = await self._process_dynamic_item(item, creator)
+                if sent is False:
+                    delivery_failed = True
+                    self.logger.warning(
+                        f"派发 {creator.name} 动态失败（通知返回 False），保留游标等待下次重试"
+                    )
+                    break
                 newest_sent = str(item.get("id_str") or item.get("id"))
             except PushQuietActive:
                 quiet_stopped = True
@@ -1958,7 +2055,7 @@ class MonitorService:
                     f"派发 {creator.name} 动态失败: {e}", exc_info=True
                 )
 
-        if quiet_stopped:
+        if quiet_stopped or delivery_failed:
             if newest_sent:
                 self.state.set_last_seen(creator.uid, newest_sent)
                 self.state.save()
@@ -2273,10 +2370,15 @@ class MonitorService:
                 sent_items: List[Dict[str, Any]] = []
                 for it in initial_items:
                     try:
-                        await self._process_dynamic_item(it, creator)
+                        sent = await self._process_dynamic_item(it, creator)
                     except PushQuietActive:
                         self.logger.info(
                             f"推送静默开始，{creator.name} 未发送的动态保留到结束后"
+                        )
+                        break
+                    if sent is False:
+                        self.logger.warning(
+                            f"补发 {creator.name} 动态失败（通知返回 False），保留游标等待下次重试"
                         )
                         break
                     sent_items.append(it)
@@ -2347,10 +2449,15 @@ class MonitorService:
         sent_items = []
         for it in new_items:
             try:
-                await self._process_dynamic_item(it, creator)
+                sent = await self._process_dynamic_item(it, creator)
             except PushQuietActive:
                 self.logger.info(
                     f"推送静默开始，{creator.name} 未发送的动态保留到结束后"
+                )
+                break
+            if sent is False:
+                self.logger.warning(
+                    f"推送 {creator.name} 动态失败（通知返回 False），保留游标等待下次重试"
                 )
                 break
             sent_items.append(it)
@@ -2367,7 +2474,7 @@ class MonitorService:
 
     async def _process_dynamic_item(
         self, item: Dict[str, Any], creator: Creator
-    ) -> None:
+    ) -> bool:
         """处理单个动态项"""
         self._ensure_content_push_allowed()
         did = str(item.get("id_str") or item.get("id"))
@@ -2376,10 +2483,9 @@ class MonitorService:
 
         if vinfo:
             # 处理视频动态
-            await self._process_video_dynamic(item, vinfo, creator, url)
-        else:
-            # 处理普通动态
-            await self._process_text_dynamic(item, creator, url)
+            return await self._process_video_dynamic(item, vinfo, creator, url)
+        # 处理普通动态
+        return await self._process_text_dynamic(item, creator, url)
 
     async def _process_video_dynamic(
         self,
@@ -2387,20 +2493,21 @@ class MonitorService:
         vinfo: Tuple[str, str],
         creator: Creator,
         dynamic_url: str,
-    ) -> None:
+    ) -> bool:
         """处理视频动态"""
         bvid, title = vinfo
         video_url = self.VIDEO_PC_URL.format(bvid=bvid)
         rendered = self._render_video_dynamic_message(item)
-        markdown_content = rendered["markdown_content"]
+        base_markdown = rendered["markdown_content"]
 
         # 🆕 评论获取功能
         comment_content = await self._fetch_video_comments(bvid, title, creator)
         if comment_content:
-            markdown_content += f"\n\n{comment_content}"
+            base_markdown += f"\n\n{comment_content}"
 
         # AI总结
         summary_text = None
+        summary_fallback_text = None
         summary_markdown = None
         summary_source = "subtitle"
         knowledge_doc_url = None
@@ -2418,7 +2525,8 @@ class MonitorService:
                     self.logger.info(
                         f"{creator.name}: 视频已加入延迟总结队列（{len(self._summary_queue)} 待处理）"
                     )
-                    summary_text = "AI 总结将在整点批量生成"
+                    summary_fallback_text = "AI 总结将在整点批量生成"
+                    summary_text = summary_fallback_text
                 elif hasattr(self.summarizer, "summarize_video"):
                     ok, message, result = await self.summarizer.summarize_video(
                         video_url
@@ -2428,7 +2536,8 @@ class MonitorService:
                         summary_source = result.summary_source or "subtitle"
                         summary_text = f"**AI 总结**\n\n{summary_markdown}"
                     else:
-                        summary_text = f"AI总结失败：{message}"
+                        summary_fallback_text = f"AI总结失败：{message}"
+                        summary_text = summary_fallback_text
                 else:
                     (
                         ok,
@@ -2442,15 +2551,18 @@ class MonitorService:
                         if links and links[0]:
                             summary_text += f"\n\n[查看完整总结]({links[0]})"
                     elif ok and links:
-                        summary_text = f"[AI总结链接]({links[0]})"
+                        summary_fallback_text = f"[AI总结链接]({links[0]})"
+                        summary_text = summary_fallback_text
                     else:
                         detail = ""
                         if contents and contents[0]:
                             detail = f"\n\n{contents[0]}"
-                        summary_text = f"AI总结失败：{message}{detail}"
+                        summary_fallback_text = f"AI总结失败：{message}{detail}"
+                        summary_text = summary_fallback_text
         except Exception as e:
             self.logger.error(f"AI总结异常: {e}")
-            summary_text = f"AI总结异常：{str(e)}"
+            summary_fallback_text = f"AI总结异常：{str(e)}"
+            summary_text = summary_fallback_text
 
         if summary_markdown and getattr(self, "feishu_docs_service", None):
             try:
@@ -2472,46 +2584,73 @@ class MonitorService:
             except Exception as e:
                 self.logger.error("写入飞书知识库异常: %s", str(e))
 
+        preview_url = knowledge_doc_url
+        if knowledge_doc_url and getattr(self, "feishu_docs_service", None) and hasattr(
+            self.feishu_docs_service, "to_shareable_url"
+        ):
+            try:
+                preview_url = await self.feishu_docs_service.to_shareable_url(
+                    knowledge_doc_url
+                )
+            except Exception as e:
+                self.logger.warning("解析知识库预览链接失败: %s", str(e))
+
+        notifier = self.notifier
+        if not notifier:
+            return True
+
+        try:
+            self._ensure_content_push_allowed()
+        except PushQuietActive:
+            if queued_entry is not None:
+                try:
+                    self._summary_queue.remove(queued_entry)
+                except ValueError:
+                    pass
+            raise
+
+        target_channel = self._resolve_creator_channel(creator)
+        if getattr(notifier, "supports_rich_payload", False):
+            send_result = await notifier.send_card_message(
+                creator.name,
+                "哔哩哔哩",
+                base_markdown,
+                channel=target_channel,
+                addition_title=rendered["addition_title"],
+                addition_subtitle=rendered["addition_subtitle"],
+                links=[("📺 原视频", video_url), ("📄 原动态", dynamic_url)],
+                knowledge_doc_url=knowledge_doc_url,
+                knowledge_doc_preview_url=preview_url,
+                summary_markdown=summary_markdown,
+                summary_fallback_text=summary_fallback_text,
+                cover_url=self._extract_video_cover_url(item),
+            )
+            return send_result is not False
+
+        # 向后兼容旧式 FeishuBot / 单测 mock
+        markdown_content = base_markdown
         if summary_text and knowledge_doc_url:
             summary_text = "**AI 总结**\n\n已写入飞书知识库，完整内容见下条链接预览。"
 
         if summary_text:
             markdown_content += f"\n\n{summary_text}"
 
-        # 发送到飞书
-        if self.feishu_bot:
-            try:
-                self._ensure_content_push_allowed()
-            except PushQuietActive:
-                if queued_entry is not None:
-                    try:
-                        self._summary_queue.remove(queued_entry)
-                    except ValueError:
-                        pass
-                raise
-            await self.feishu_bot.send_card_message(
-                creator.name,
-                "哔哩哔哩",
-                markdown_content,
-                channel=creator.feishu_channel,
-                addition_title=rendered["addition_title"],
-                addition_subtitle=rendered["addition_subtitle"],
+        send_result = await notifier.send_card_message(
+            creator.name,
+            "哔哩哔哩",
+            markdown_content,
+            channel=target_channel,
+            addition_title=rendered["addition_title"],
+            addition_subtitle=rendered["addition_subtitle"],
+        )
+        if send_result is False:
+            return False
+        if knowledge_doc_url and hasattr(notifier, "send_text"):
+            await notifier.send_text(
+                preview_url,
+                channel=target_channel,
             )
-            if knowledge_doc_url and hasattr(self.feishu_bot, "send_text"):
-                preview_url = knowledge_doc_url
-                if getattr(self, "feishu_docs_service", None) and hasattr(
-                    self.feishu_docs_service, "to_shareable_url"
-                ):
-                    try:
-                        preview_url = await self.feishu_docs_service.to_shareable_url(
-                            knowledge_doc_url
-                        )
-                    except Exception as e:
-                        self.logger.warning("解析知识库预览链接失败: %s", str(e))
-                await self.feishu_bot.send_text(
-                    preview_url,
-                    channel=creator.feishu_channel,
-                )
+        return True
 
     async def _fetch_video_comments(
         self, bvid: str, video_title: str, creator: Creator
@@ -2577,7 +2716,7 @@ class MonitorService:
 
     async def _process_text_dynamic(
         self, item: Dict[str, Any], creator: Creator, url: str
-    ) -> None:
+    ) -> bool:
         """处理文字动态"""
         rendered = self._render_dynamic_message(item)
 
@@ -2588,17 +2727,33 @@ class MonitorService:
             rendered["addition_title"],
         )
 
-        # 发送到飞书
-        if self.feishu_bot:
-            self._ensure_content_push_allowed()
-            await self.feishu_bot.send_card_message(
+        # 发送通知
+        notifier = self.notifier
+        if not notifier:
+            return True
+
+        self._ensure_content_push_allowed()
+        target_channel = self._resolve_creator_channel(creator)
+        if getattr(notifier, "supports_rich_payload", False):
+            send_result = await notifier.send_card_message(
                 creator.name,
                 "哔哩哔哩",
                 rendered["markdown_content"],
-                channel=creator.feishu_channel,
+                channel=target_channel,
+                addition_title=rendered["addition_title"],
+                addition_subtitle=rendered["addition_subtitle"],
+                links=[("📄 原动态", url)],
+            )
+        else:
+            send_result = await notifier.send_card_message(
+                creator.name,
+                "哔哩哔哩",
+                rendered["markdown_content"],
+                channel=target_channel,
                 addition_title=rendered["addition_title"],
                 addition_subtitle=rendered["addition_subtitle"],
             )
+        return send_result is not False
 
     async def monitor_single_creator(self, creator: Creator) -> None:
         """监控单个创作者的独立任务"""
@@ -3090,7 +3245,23 @@ class MonitorService:
                 # 如果配置中显式禁用（enabled=false），则跳过该条目以便保留但不生效
                 if i.get("enabled", True) is False:
                     continue
-                channel = i.get("feishu_channel") or i.get("channel")
+                raw_channels = i.get("channels")
+                if raw_channels is None:
+                    raw_channels = i.get("feishu_channel") or i.get("channel")
+                parsed_channels: Optional[List[str]] = None
+                primary_channel: Optional[str] = None
+                if isinstance(raw_channels, list):
+                    cleaned_channels = [
+                        str(x).strip()
+                        for x in raw_channels
+                        if isinstance(x, str) and x.strip()
+                    ]
+                    if cleaned_channels:
+                        parsed_channels = cleaned_channels
+                        primary_channel = cleaned_channels[0]
+                elif isinstance(raw_channels, str) and raw_channels.strip():
+                    primary_channel = raw_channels.strip()
+                    parsed_channels = [primary_channel]
 
                 crons_val = i.get("crons")
                 if crons_val is None:
@@ -3120,7 +3291,8 @@ class MonitorService:
                     comment_poll_window_seconds=int(
                         i.get("comment_poll_window_seconds", 24 * 3600)
                     ),
-                    feishu_channel=str(channel).strip() if channel else None,
+                    feishu_channel=primary_channel,
+                    channels=parsed_channels,
                     crons=crons,
                     jitter_seconds=jitter_seconds,
                     latency_tier=str(i.get("latency_tier", "normal") or "normal"),
