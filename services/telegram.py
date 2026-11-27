@@ -21,6 +21,7 @@ import logging
 import mimetypes
 import os
 import re
+import struct
 import time
 from collections import deque
 from dataclasses import dataclass
@@ -41,7 +42,21 @@ MAX_TEXT_LEN = 4096
 SAFE_TEXT_LEN = 4000
 MAX_CAPTION_LEN = 980
 MAX_PHOTO_BYTES = 10 * 1024 * 1024  # 10 MB Telegram multipart sendPhoto limit
+MAX_DOCUMENT_BYTES = 50 * 1024 * 1024  # 50 MB Telegram multipart sendDocument limit
+MAX_PHOTO_DIMENSION_SUM = 10000
+MAX_PHOTO_ASPECT_RATIO = 20.0
 MAX_MEDIA_GROUP_SIZE = 10
+
+_PHOTO_FALLBACK_ERRORS = (
+    "photo_invalid_dimensions",
+    "image_process_failed",
+    "photo_ext_invalid",
+    "photo_save_file_invalid",
+    "webp_media_empty",
+)
+_JPEG_SOF_MARKERS = frozenset(
+    (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF)
+)
 
 _MD_IMAGE_RE = re.compile(
     r'!\[([^\]]*)\]\(\s*((?:https?:)?//[^\s)"\']+)(?:\s+["\'][^"\']*["\'])?\s*\)'
@@ -740,6 +755,123 @@ def _guess_image_filename_and_ctype(
     return f"image_{index}.jpg", "image/jpeg"
 
 
+def _probe_image_dimensions(data: bytes) -> Optional[tuple[int, int]]:
+    """Pure-Python image dimension probe for JPEG, PNG, GIF, and WebP.
+
+    Returns ``(width, height)`` or ``None`` if the format/header cannot be parsed.
+    """
+    if not data or len(data) < 10:
+        return None
+
+    # PNG: 8-byte signature + IHDR chunk
+    if len(data) >= 24 and data[:8] == b"\x89PNG\r\n\x1a\n" and data[12:16] == b"IHDR":
+        w, h = struct.unpack(">II", data[16:24])
+        if w > 0 and h > 0:
+            return w, h
+        return None
+
+    # GIF: GIF87a / GIF89a
+    if data[:6] in (b"GIF87a", b"GIF89a"):
+        w, h = struct.unpack("<HH", data[6:10])
+        if w > 0 and h > 0:
+            return w, h
+        return None
+
+    # WebP: RIFF....WEBP + VP8X / VP8 / VP8L
+    if len(data) >= 25 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        chunk = data[12:16]
+        if chunk == b"VP8X" and len(data) >= 30:
+            w = int.from_bytes(data[24:27], "little") + 1
+            h = int.from_bytes(data[27:30], "little") + 1
+            if w > 0 and h > 0:
+                return w, h
+            return None
+        if chunk == b"VP8 " and len(data) >= 30 and data[23:26] == b"\x9d\x01\x2a":
+            raw_w, raw_h = struct.unpack("<HH", data[26:30])
+            w = raw_w & 0x3FFF
+            h = raw_h & 0x3FFF
+            if w > 0 and h > 0:
+                return w, h
+            return None
+        if chunk == b"VP8L" and len(data) >= 25 and data[20] == 0x2F:
+            bits = struct.unpack("<I", data[21:25])[0]
+            w = (bits & 0x3FFF) + 1
+            h = ((bits >> 14) & 0x3FFF) + 1
+            if w > 0 and h > 0:
+                return w, h
+            return None
+        return None
+
+    # JPEG: SOI (FF D8) + marker scan to SOF*
+    if data[:2] == b"\xff\xd8":
+        pos = 2
+        n = len(data)
+        while pos < n:
+            # Find marker prefix 0xFF
+            while pos < n and data[pos] != 0xFF:
+                pos += 1
+            while pos < n and data[pos] == 0xFF:
+                pos += 1
+            if pos >= n:
+                break
+            marker = data[pos]
+            pos += 1
+
+            # EOI / SOS / stuffed byte
+            if marker in (0xD9, 0xDA, 0x00):
+                break
+            # Standalone markers without length
+            if marker == 0x01 or 0xD0 <= marker <= 0xD8:
+                continue
+
+            if pos + 2 > n:
+                break
+            seg_len = struct.unpack(">H", data[pos : pos + 2])[0]
+            if seg_len < 2:
+                break
+
+            if marker in _JPEG_SOF_MARKERS:
+                if pos + 7 <= n:
+                    h, w = struct.unpack(">HH", data[pos + 3 : pos + 7])
+                    if w > 0 and h > 0:
+                        return w, h
+                return None
+
+            pos += seg_len
+
+    return None
+
+
+def _is_telegram_photo_compatible(data: bytes) -> bool:
+    """Check whether image bytes satisfy Telegram ``sendPhoto`` limits.
+
+    - File size <= 10 MB
+    - If dimensions are detected: ``w + h <= 10000`` and aspect ratio <= 20
+    - If dimensions cannot be detected, returns ``True`` optimistically so
+      runtime fallback handles unexpected server rejections.
+    """
+    if not data or len(data) > MAX_PHOTO_BYTES:
+        return False
+    dims = _probe_image_dimensions(data)
+    if dims is None:
+        return True
+    w, h = dims
+    if w <= 0 or h <= 0:
+        return True
+    if w + h > MAX_PHOTO_DIMENSION_SUM:
+        return False
+    if max(w, h) / max(1, min(w, h)) > MAX_PHOTO_ASPECT_RATIO:
+        return False
+    return True
+
+
+def _is_photo_fallback_error(err: Optional[str]) -> bool:
+    if not err:
+        return False
+    lower = err.lower()
+    return any(code in lower for code in _PHOTO_FALLBACK_ERRORS)
+
+
 class TelegramSender:
     """Async Telegram Bot API client built directly on ``aiohttp``."""
 
@@ -1141,7 +1273,7 @@ class TelegramSender:
 
         return all_ok, first_msg_id
 
-    async def _send_photo_bytes(
+    async def _send_photo_bytes_with_error(
         self,
         target: TelegramTarget,
         image_bytes: bytes,
@@ -1151,7 +1283,7 @@ class TelegramSender:
         caption_html: Optional[str] = None,
         reply_markup: Optional[dict[str, Any]] = None,
         reply_to_message_id: Optional[int] = None,
-    ) -> tuple[bool, Optional[int]]:
+    ) -> tuple[bool, Optional[int], Optional[str]]:
         base = self._base_fields(target, reply_to_message_id=reply_to_message_id)
 
         def _make_form(use_html: bool = True) -> aiohttp.FormData:
@@ -1189,7 +1321,7 @@ class TelegramSender:
             target, "sendPhoto", form_data_factory=lambda: _make_form(True)
         )
         if not ok and caption_html and err and "can't parse entities" in err.lower():
-            ok, result, _ = await self._api_call(
+            ok, result, err = await self._api_call(
                 target, "sendPhoto", form_data_factory=lambda: _make_form(False)
             )
 
@@ -1198,7 +1330,148 @@ class TelegramSender:
             if ok and isinstance(result, dict)
             else None
         )
+        return ok, msg_id, err
+
+    async def _send_photo_bytes(
+        self,
+        target: TelegramTarget,
+        image_bytes: bytes,
+        filename: str,
+        content_type: str,
+        *,
+        caption_html: Optional[str] = None,
+        reply_markup: Optional[dict[str, Any]] = None,
+        reply_to_message_id: Optional[int] = None,
+    ) -> tuple[bool, Optional[int]]:
+        ok, msg_id, _ = await self._send_photo_bytes_with_error(
+            target,
+            image_bytes,
+            filename,
+            content_type,
+            caption_html=caption_html,
+            reply_markup=reply_markup,
+            reply_to_message_id=reply_to_message_id,
+        )
         return ok, msg_id
+
+    async def _send_document_bytes(
+        self,
+        target: TelegramTarget,
+        file_bytes: bytes,
+        filename: str,
+        content_type: str,
+        *,
+        caption_html: Optional[str] = None,
+        reply_markup: Optional[dict[str, Any]] = None,
+        reply_to_message_id: Optional[int] = None,
+    ) -> tuple[bool, Optional[int]]:
+        base = self._base_fields(target, reply_to_message_id=reply_to_message_id)
+
+        def _make_form(use_html: bool = True) -> aiohttp.FormData:
+            form = aiohttp.FormData()
+            form.add_field("chat_id", str(base["chat_id"]))
+            if "message_thread_id" in base:
+                form.add_field("message_thread_id", str(base["message_thread_id"]))
+            if base.get("disable_notification"):
+                form.add_field("disable_notification", "true")
+            if "reply_parameters" in base:
+                form.add_field(
+                    "reply_parameters", json.dumps(base["reply_parameters"])
+                )
+            if caption_html:
+                if use_html:
+                    form.add_field("caption", caption_html)
+                    form.add_field("parse_mode", "HTML")
+                else:
+                    plain = _truncate_utf16(
+                        html.unescape(_HTML_TAG_STRIP_RE.sub("", caption_html)),
+                        MAX_CAPTION_LEN,
+                    )
+                    form.add_field("caption", plain)
+            if reply_markup is not None:
+                form.add_field("reply_markup", json.dumps(reply_markup))
+            form.add_field(
+                "document",
+                file_bytes,
+                filename=filename,
+                content_type=content_type,
+            )
+            return form
+
+        ok, result, err = await self._api_call(
+            target, "sendDocument", form_data_factory=lambda: _make_form(True)
+        )
+        if not ok and caption_html and err and "can't parse entities" in err.lower():
+            ok, result, _ = await self._api_call(
+                target, "sendDocument", form_data_factory=lambda: _make_form(False)
+            )
+
+        msg_id = (
+            result.get("message_id")
+            if ok and isinstance(result, dict)
+            else None
+        )
+        return ok, msg_id
+
+    async def _send_photo_or_document_bytes(
+        self,
+        target: TelegramTarget,
+        image_bytes: bytes,
+        filename: str,
+        content_type: str,
+        *,
+        caption_html: Optional[str] = None,
+        reply_markup: Optional[dict[str, Any]] = None,
+        reply_to_message_id: Optional[int] = None,
+    ) -> tuple[bool, Optional[int]]:
+        """Send as ``sendPhoto`` when compatible, otherwise degrade cleanly to ``sendDocument``."""
+        if not _is_telegram_photo_compatible(image_bytes):
+            dims = _probe_image_dimensions(image_bytes)
+            self.logger.info(
+                "图片不满足 Telegram sendPhoto 限制 (filename=%s, bytes=%d, dims=%s)，改用 sendDocument 原图发送",
+                filename,
+                len(image_bytes),
+                f"{dims[0]}x{dims[1]}" if dims else "unknown",
+            )
+            return await self._send_document_bytes(
+                target,
+                image_bytes,
+                filename,
+                content_type,
+                caption_html=caption_html,
+                reply_markup=reply_markup,
+                reply_to_message_id=reply_to_message_id,
+            )
+
+        ok, msg_id, err = await self._send_photo_bytes_with_error(
+            target,
+            image_bytes,
+            filename,
+            content_type,
+            caption_html=caption_html,
+            reply_markup=reply_markup,
+            reply_to_message_id=reply_to_message_id,
+        )
+        if ok:
+            return True, msg_id
+
+        if _is_photo_fallback_error(err):
+            self.logger.warning(
+                "sendPhoto 返回图片尺寸/格式错误 (%s)，自动降级为 sendDocument 发送原图 (filename=%s)",
+                err,
+                filename,
+            )
+            return await self._send_document_bytes(
+                target,
+                image_bytes,
+                filename,
+                content_type,
+                caption_html=caption_html,
+                reply_markup=reply_markup,
+                reply_to_message_id=reply_to_message_id,
+            )
+
+        return False, None
 
     async def _send_media_group_bytes(
         self,
@@ -1271,9 +1544,9 @@ class TelegramSender:
                 if not data:
                     self.logger.warning("下载图片内容为空: %s", normalized)
                     return None
-                if len(data) > MAX_PHOTO_BYTES:
+                if len(data) > MAX_DOCUMENT_BYTES:
                     self.logger.warning(
-                        "图片超过 10MB 限制 (%d bytes)，已跳过: %s",
+                        "图片超过 50MB 限制 (%d bytes)，已跳过: %s",
                         len(data),
                         normalized,
                     )
@@ -1405,7 +1678,7 @@ class TelegramSender:
         if len(downloaded_images) == 1:
             img_bytes, filename, ctype = downloaded_images[0]
             if _plain_utf16_len(full_html) <= MAX_CAPTION_LEN:
-                ok, _ = await self._send_photo_bytes(
+                ok, _ = await self._send_photo_or_document_bytes(
                     target,
                     img_bytes,
                     filename,
@@ -1415,16 +1688,16 @@ class TelegramSender:
                 )
                 if ok:
                     return True
-                # Fallback to text if photo upload rejected
+                # Fallback to text if photo/document upload rejected
                 self.logger.warning(
-                    "单图 sendPhoto 失败，降级为纯文本推送 (target=%s)", target.name
+                    "单图上传失败，降级为纯文本推送 (target=%s)", target.name
                 )
                 text_ok, _ = await self._send_html_chunks(
                     target, full_html, reply_markup=keyboard
                 )
                 return text_ok
 
-            # Long content (> 980): photo with concise header/meta caption + buttons,
+            # Long content (> 980): photo/document with concise header/meta caption + buttons,
             # followed by reply message(s) with complete HTML body + buttons on last chunk.
             caption_candidates: list[str] = []
             if header_html:
@@ -1448,7 +1721,7 @@ class TelegramSender:
                 )[0]
                 content_fully_in_caption = False
 
-            photo_ok, photo_msg_id = await self._send_photo_bytes(
+            photo_ok, photo_msg_id = await self._send_photo_or_document_bytes(
                 target,
                 img_bytes,
                 filename,
@@ -1458,7 +1731,7 @@ class TelegramSender:
             )
             if not photo_ok:
                 self.logger.warning(
-                    "长文单图 sendPhoto 失败，降级为纯文本推送 (target=%s)", target.name
+                    "长文单图上传失败，降级为纯文本推送 (target=%s)", target.name
                 )
                 text_ok, _ = await self._send_html_chunks(
                     target, full_html, reply_markup=keyboard
@@ -1477,24 +1750,93 @@ class TelegramSender:
             )
             return body_ok
 
-        # Case 3: 2-10 images -> sendMediaGroup + follow-up sendMessage with body & buttons
+        # Case 3: 2-10 images -> split photo-compatible vs oversized/long document-only
         album_caption = header_html
         if album_caption and _plain_utf16_len(album_caption) > MAX_CAPTION_LEN:
             album_caption = split_telegram_html(
                 album_caption, max_len=MAX_CAPTION_LEN
             )[0]
 
-        album_ok, album_first_msg_id = await self._send_media_group_bytes(
-            target,
-            downloaded_images,
-            caption_html=album_caption or None,
+        photo_compatible: list[tuple[bytes, str, str]] = []
+        document_only: list[tuple[bytes, str, str]] = []
+        for img_item in downloaded_images:
+            if _is_telegram_photo_compatible(img_item[0]):
+                photo_compatible.append(img_item)
+            else:
+                document_only.append(img_item)
+
+        first_media_msg_id: Optional[int] = None
+        caption_sent = False
+
+        if len(photo_compatible) >= 2:
+            album_ok, album_first_msg_id = await self._send_media_group_bytes(
+                target,
+                photo_compatible,
+                caption_html=album_caption or None,
+            )
+            if album_ok:
+                first_media_msg_id = album_first_msg_id
+                caption_sent = bool(album_caption)
+            else:
+                self.logger.warning(
+                    "sendMediaGroup 失败，逐张降级发送以防丢图 (target=%s, count=%d)",
+                    target.name,
+                    len(photo_compatible),
+                )
+                for img_bytes, filename, ctype in photo_compatible:
+                    cap = album_caption if (not caption_sent and album_caption) else None
+                    item_ok, item_msg_id = await self._send_photo_or_document_bytes(
+                        target,
+                        img_bytes,
+                        filename,
+                        ctype,
+                        caption_html=cap,
+                        reply_to_message_id=first_media_msg_id,
+                    )
+                    if item_ok:
+                        if cap:
+                            caption_sent = True
+                        if first_media_msg_id is None and item_msg_id is not None:
+                            first_media_msg_id = item_msg_id
+        elif len(photo_compatible) == 1:
+            img_bytes, filename, ctype = photo_compatible[0]
+            cap = album_caption or None
+            item_ok, item_msg_id = await self._send_photo_or_document_bytes(
+                target,
+                img_bytes,
+                filename,
+                ctype,
+                caption_html=cap,
+            )
+            if item_ok:
+                if cap:
+                    caption_sent = True
+                first_media_msg_id = item_msg_id
+
+        for img_bytes, filename, ctype in document_only:
+            cap = album_caption if (not caption_sent and album_caption) else None
+            doc_ok, doc_msg_id = await self._send_document_bytes(
+                target,
+                img_bytes,
+                filename,
+                ctype,
+                caption_html=cap,
+                reply_to_message_id=first_media_msg_id,
+            )
+            if doc_ok:
+                if cap:
+                    caption_sent = True
+                if first_media_msg_id is None and doc_msg_id is not None:
+                    first_media_msg_id = doc_msg_id
+
+        follow_text = (
+            body_html if (caption_sent and body_html) else full_html
         )
-        follow_text = body_html if (album_ok and album_caption and body_html) else full_html
         text_ok, _ = await self._send_html_chunks(
             target,
             follow_text,
             reply_markup=keyboard,
-            reply_to_message_id=album_first_msg_id if album_ok else None,
+            reply_to_message_id=first_media_msg_id,
         )
         return text_ok
 

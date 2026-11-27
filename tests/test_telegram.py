@@ -8,6 +8,7 @@ import html
 import json
 import os
 import re
+import struct
 import tempfile
 import unittest
 from html.parser import HTMLParser
@@ -22,13 +23,49 @@ from services.telegram import (
     MAX_TEXT_LEN,
     TelegramSender,
     TelegramTarget,
+    _is_telegram_photo_compatible,
     _plain_utf16_len,
+    _probe_image_dimensions,
     _utf16_len,
     extract_markdown_images,
     format_video_summary_html,
     markdown_to_telegram_html,
     split_telegram_html,
 )
+
+
+def _make_png(width: int, height: int) -> bytes:
+    ihdr = struct.pack(">IIBBBBB", width, height, 8, 2, 0, 0, 0)
+    return b"\x89PNG\r\n\x1a\n" + struct.pack(">I", len(ihdr)) + b"IHDR" + ihdr + b"\x00\x00\x00\x00"
+
+
+def _make_jpeg(width: int, height: int, *, sof_marker: int = 0xC0) -> bytes:
+    # SOI + APP0 dummy segment + SOF* segment + EOI
+    app0 = b"\xff\xe0" + struct.pack(">H", 16) + (b"\x00" * 14)
+    sof_payload = struct.pack(">BHHB", 8, height, width, 3) + (b"\x00" * 9)
+    sof = bytes([0xFF, sof_marker]) + struct.pack(">H", len(sof_payload) + 2) + sof_payload
+    return b"\xff\xd8" + app0 + sof + b"\xff\xd9"
+
+
+def _make_gif(width: int, height: int) -> bytes:
+    return b"GIF89a" + struct.pack("<HH", width, height) + b"\x00\x00\x00"
+
+
+def _make_webp_vp8x(width: int, height: int) -> bytes:
+    payload = b"\x00\x00\x00\x00" + (width - 1).to_bytes(3, "little") + (height - 1).to_bytes(3, "little")
+    return b"RIFF" + struct.pack("<I", 4 + 8 + len(payload)) + b"WEBP" + b"VP8X" + struct.pack("<I", len(payload)) + payload
+
+
+def _make_webp_vp8(width: int, height: int) -> bytes:
+    # 3-byte frame tag + 3-byte start code 9d 01 2a + 2-byte width + 2-byte height
+    payload = b"\x00\x00\x00\x9d\x01\x2a" + struct.pack("<HH", width, height)
+    return b"RIFF" + struct.pack("<I", 4 + 8 + len(payload)) + b"WEBP" + b"VP8 " + struct.pack("<I", len(payload)) + payload
+
+
+def _make_webp_vp8l(width: int, height: int) -> bytes:
+    bits = ((width - 1) & 0x3FFF) | (((height - 1) & 0x3FFF) << 14)
+    payload = b"\x2f" + struct.pack("<I", bits)
+    return b"RIFF" + struct.pack("<I", 4 + 8 + len(payload)) + b"WEBP" + b"VP8L" + struct.pack("<I", len(payload)) + payload
 
 
 class _StrictTagBalanceParser(HTMLParser):
@@ -551,6 +588,210 @@ class TestTelegramSender(unittest.IsolatedAsyncioTestCase):
             self.assertEqual(sleep_mock.await_count, 0)
             self.assertTrue(await sender.send_text(target, "m3"))
             self.assertEqual(sleep_mock.await_count, 1)
+
+    def test_probe_image_dimensions_and_compatibility(self) -> None:
+        # Normal images
+        self.assertEqual(_probe_image_dimensions(_make_jpeg(1320, 2848)), (1320, 2848))
+        self.assertEqual(
+            _probe_image_dimensions(_make_jpeg(1920, 1080, sof_marker=0xC2)),
+            (1920, 1080),
+        )
+        self.assertEqual(_probe_image_dimensions(_make_png(800, 600)), (800, 600))
+        self.assertEqual(_probe_image_dimensions(_make_gif(320, 240)), (320, 240))
+        self.assertEqual(
+            _probe_image_dimensions(_make_webp_vp8x(1320, 14250)), (1320, 14250)
+        )
+        self.assertEqual(_probe_image_dimensions(_make_webp_vp8(640, 480)), (640, 480))
+        self.assertEqual(_probe_image_dimensions(_make_webp_vp8l(512, 512)), (512, 512))
+
+        # Telegram sendPhoto compatibility checks
+        self.assertTrue(_is_telegram_photo_compatible(_make_jpeg(1320, 2848)))
+        # w + h = 15570 > 10000 -> incompatible
+        self.assertFalse(_is_telegram_photo_compatible(_make_jpeg(1320, 14250)))
+        self.assertFalse(_is_telegram_photo_compatible(_make_png(1320, 14250)))
+        self.assertFalse(_is_telegram_photo_compatible(_make_webp_vp8x(1320, 14250)))
+        # Aspect ratio 2100 / 100 = 21 > 20 -> incompatible
+        self.assertFalse(_is_telegram_photo_compatible(_make_png(100, 2100)))
+        # Unknown header -> optimistic True
+        self.assertTrue(_is_telegram_photo_compatible(b"unknown-binary-bytes-123456"))
+
+    async def test_single_tall_image_goes_directly_to_send_document(self) -> None:
+        api = _FakeSession()
+        tall_jpg = _make_jpeg(1320, 14250)
+        media = _FakeSession(
+            get_handler=lambda url, rec: _FakeResponse(
+                200, raw_bytes=tall_jpg, headers={"Content-Type": "image/jpeg"}
+            )
+        )
+        sender = self._make_sender(api, media)
+        target = self._make_target()
+
+        ok = await sender.send_card_message(
+            target,
+            "长图博主",
+            "超长复盘截图",
+            cover_url="https://i0.hdslb.com/bfs/new_dyn/tall.jpg",
+            links=[("📄 原动态", "https://t.bilibili.com/1275329983848382488")],
+        )
+        self.assertTrue(ok)
+        self.assertEqual(len(api.post_calls), 1)
+        call = api.post_calls[0]
+        self.assertTrue(call["url"].endswith("/sendDocument"))
+        self.assertIn("document", call["form_fields"])
+        self.assertIn("超长复盘截图", call["form_fields"]["caption"]["value"])
+        self.assertIn("reply_markup", call["form_fields"])
+
+    async def test_single_photo_runtime_invalid_dimensions_falls_back_to_document(self) -> None:
+        def _post_handler(url: str, rec: dict[str, Any]) -> _FakeResponse:
+            if url.endswith("/sendPhoto"):
+                return _FakeResponse(
+                    400,
+                    {
+                        "ok": False,
+                        "error_code": 400,
+                        "description": "Bad Request: PHOTO_INVALID_DIMENSIONS",
+                    },
+                )
+            return _FakeResponse(200, {"ok": True, "result": {"message_id": 77}})
+
+        api = _FakeSession(post_handler=_post_handler)
+        # Unprobed bytes -> optimistic sendPhoto -> runtime 400 -> auto sendDocument
+        media = _FakeSession(
+            get_handler=lambda url, rec: _FakeResponse(
+                200, raw_bytes=b"opaque-image-bytes", headers={"Content-Type": "image/jpeg"}
+            )
+        )
+        sender = self._make_sender(api, media)
+        target = self._make_target()
+
+        ok = await sender.send_card_message(
+            target,
+            "博主B",
+            "运行时降级测试",
+            cover_url="https://i0.hdslb.com/bfs/new_dyn/opaque.jpg",
+        )
+        self.assertTrue(ok)
+        self.assertEqual(len(api.post_calls), 2)
+        self.assertTrue(api.post_calls[0]["url"].endswith("/sendPhoto"))
+        self.assertTrue(api.post_calls[1]["url"].endswith("/sendDocument"))
+        self.assertEqual(
+            api.post_calls[1]["form_fields"]["document"]["value"], b"opaque-image-bytes"
+        )
+
+    async def test_mixed_normal_and_tall_images_dispatches_photo_plus_document(self) -> None:
+        """Simulate did=1275329983848382488: 1320x2848 (normal) + 1320x14250 (tall)."""
+        api = _FakeSession()
+        normal_jpg = _make_jpeg(1320, 2848)
+        tall_jpg = _make_jpeg(1320, 14250)
+
+        def _get_handler(url: str, rec: dict[str, Any]) -> _FakeResponse:
+            if "tall" in url:
+                return _FakeResponse(
+                    200, raw_bytes=tall_jpg, headers={"Content-Type": "image/jpeg"}
+                )
+            return _FakeResponse(
+                200, raw_bytes=normal_jpg, headers={"Content-Type": "image/jpeg"}
+            )
+
+        media = _FakeSession(get_handler=_get_handler)
+        sender = self._make_sender(api, media)
+        target = self._make_target()
+
+        ok = await sender.send_card_message(
+            target,
+            "财经UP",
+            "盘后复盘长图动态",
+            addition_title="新动态",
+            image_urls=[
+                "https://i0.hdslb.com/bfs/new_dyn/normal.jpg",
+                "https://i0.hdslb.com/bfs/new_dyn/tall.jpg",
+            ],
+            links=[("📄 原动态", "https://t.bilibili.com/1275329983848382488")],
+        )
+        self.assertTrue(ok)
+        # 1) normal photo via sendPhoto (with header caption), 2) tall image via sendDocument (replying to photo),
+        # 3) body text + keyboard via sendMessage (replying to photo).
+        self.assertEqual(len(api.post_calls), 3)
+        self.assertTrue(api.post_calls[0]["url"].endswith("/sendPhoto"))
+        self.assertIn("新动态", api.post_calls[0]["form_fields"]["caption"]["value"])
+
+        self.assertTrue(api.post_calls[1]["url"].endswith("/sendDocument"))
+        self.assertEqual(
+            json.loads(api.post_calls[1]["form_fields"]["reply_parameters"]["value"])["message_id"],
+            1,
+        )
+        self.assertEqual(api.post_calls[1]["form_fields"]["document"]["value"], tall_jpg)
+
+        self.assertTrue(api.post_calls[2]["url"].endswith("/sendMessage"))
+        self.assertEqual(api.post_calls[2]["json"]["reply_parameters"]["message_id"], 1)
+        self.assertIn("盘后复盘长图动态", api.post_calls[2]["json"]["text"])
+        self.assertIn("reply_markup", api.post_calls[2]["json"])
+
+    async def test_media_group_failure_degrades_per_image_without_losing_photos(self) -> None:
+        def _post_handler(url: str, rec: dict[str, Any]) -> _FakeResponse:
+            if url.endswith("/sendMediaGroup"):
+                return _FakeResponse(
+                    400,
+                    {
+                        "ok": False,
+                        "error_code": 400,
+                        "description": 'Bad Request: failed to send message #2 with the error message "PHOTO_INVALID_DIMENSIONS"',
+                    },
+                )
+            if url.endswith("/sendPhoto") and rec["form_fields"]["photo"]["value"] == b"opaque-bad":
+                return _FakeResponse(
+                    400,
+                    {
+                        "ok": False,
+                        "error_code": 400,
+                        "description": "Bad Request: PHOTO_INVALID_DIMENSIONS",
+                    },
+                )
+            return _FakeResponse(
+                200, {"ok": True, "result": {"message_id": len(api.post_calls)}}
+            )
+
+        api = _FakeSession(post_handler=_post_handler)
+
+        def _get_handler(url: str, rec: dict[str, Any]) -> _FakeResponse:
+            payload = b"opaque-bad" if "img2" in url else b"opaque-good"
+            return _FakeResponse(200, raw_bytes=payload, headers={"Content-Type": "image/jpeg"})
+
+        media = _FakeSession(get_handler=_get_handler)
+        sender = self._make_sender(api, media)
+        target = self._make_target()
+
+        ok = await sender.send_card_message(
+            target,
+            "多图博主",
+            "两张图相册降级测试",
+            addition_title="图集动态",
+            image_urls=[
+                "https://i0.hdslb.com/img1.jpg",
+                "https://i0.hdslb.com/img2.jpg",
+            ],
+            links=[("📄 原动态", "https://t.bilibili.com/555")],
+        )
+        self.assertTrue(ok)
+        # Sequence:
+        # 1: sendMediaGroup (400)
+        # 2: sendPhoto img1 (200, msg_id=2, carries header caption)
+        # 3: sendPhoto img2 (400 PHOTO_INVALID_DIMENSIONS)
+        # 4: sendDocument img2 (200, replies to msg_id=2)
+        # 5: sendMessage body + buttons (200, replies to msg_id=2)
+        endpoints = [c["url"].rsplit("/", 1)[-1] for c in api.post_calls]
+        self.assertEqual(
+            endpoints,
+            ["sendMediaGroup", "sendPhoto", "sendPhoto", "sendDocument", "sendMessage"],
+        )
+        self.assertIn("图集动态", api.post_calls[1]["form_fields"]["caption"]["value"])
+        self.assertEqual(
+            json.loads(api.post_calls[3]["form_fields"]["reply_parameters"]["value"])["message_id"],
+            2,
+        )
+        self.assertEqual(api.post_calls[4]["json"]["reply_parameters"]["message_id"], 2)
+        self.assertIn("两张图相册降级测试", api.post_calls[4]["json"]["text"])
+        self.assertIn("reply_markup", api.post_calls[4]["json"])
 
     async def test_send_card_message_multi_images_media_group(self) -> None:
         api = _FakeSession(
