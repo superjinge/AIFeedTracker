@@ -1,6 +1,6 @@
 # syntax=docker/dockerfile:1
 # 构建阶段：安装依赖
-FROM python:3.11-slim-bullseye AS builder
+FROM python:3.11-slim-bookworm AS builder
 
 WORKDIR /app
 
@@ -46,7 +46,7 @@ RUN uv venv /app/.venv && \
     rm -f requirements.txt
 
 # 运行阶段：精简镜像
-FROM python:3.11-slim-bullseye
+FROM python:3.11-slim-bookworm
 
 WORKDIR /app
 

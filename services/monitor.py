@@ -13,7 +13,7 @@ import random
 import time
 from pathlib import Path
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, time as dt_time, timedelta, timezone
 from typing import Any, Dict, List, Optional, Tuple
 
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
@@ -293,6 +293,10 @@ def _next_session_start(spec: str, now: datetime) -> Optional[datetime]:
     return None
 
 
+class PushQuietActive(Exception):
+    """内容推送落在静默窗口内。调用方不得把未发送的动态记为已读。"""
+
+
 class MonitorService:
     """B站动态监控服务"""
 
@@ -309,11 +313,15 @@ class MonitorService:
     _COMMENT_TYPE_TO_RESOURCE: Dict[int, CommentResourceType] = {
         1: CommentResourceType.VIDEO,
         11: CommentResourceType.DYNAMIC_DRAW,
+        12: CommentResourceType.ARTICLE,
         17: CommentResourceType.DYNAMIC,
     }
 
     # 凭证刷新间隔（秒）：每6小时检查一次
     _CREDENTIAL_REFRESH_INTERVAL = 6 * 3600
+
+    # 推送静默时间非法时的重试间隔：暂停推送，避免把错误配置当成关闭
+    _PUSH_QUIET_INVALID_RETRY_SECONDS = 300
 
     # 二维码提醒间隔（秒）：避免重复刷屏
     _QR_NOTIFY_INTERVAL = 10 * 60
@@ -324,6 +332,8 @@ class MonitorService:
 
     # 评论轮询最多翻页数：避免高流量动态过度请求
     _COMMENT_POLL_MAX_PAGES = 3
+    # 每轮每个博主最多盯的动态数；窗口内不足时用已拉取动态回填
+    _COMMENT_POLL_MAX_ITEMS = 5
 
     def __init__(
         self,
@@ -364,6 +374,9 @@ class MonitorService:
 
         # 档位 A + 分层延迟配置
         self.feed_config: dict = dict(FEED_CONFIG)
+        self._push_quiet_invalid_logged = False
+        self._push_quiet_skip_logged = False
+        self._log_push_quiet_config()
 
         # 延迟总结队列：summarize_mode=deferred 的视频在此累积，由批量 cron 消费
         # 元素: {"creator": Creator, "item": dict, "video_url": str}
@@ -430,8 +443,21 @@ class MonitorService:
 
         except Exception as e:
             self.logger.warning(f"凭证刷新失败: {e}")
+            self._last_credential_refresh = current_time
+            if await self._credential_still_valid():
+                self.logger.warning("凭证刷新失败但登录仍有效，跳过扫码提醒")
+                return True
             await self._notify_qr_login_needed("凭证刷新失败")
-            # 不发送通知，等获取动态失败时自然会知道
+            return False
+
+    async def _credential_still_valid(self) -> bool:
+        check_valid = getattr(self.credential, "check_valid", None)
+        if not callable(check_valid):
+            return False
+        try:
+            return bool(await check_valid())
+        except Exception as e:
+            self.logger.warning(f"登录有效性检查失败: {e}")
             return False
 
     @staticmethod
@@ -987,11 +1013,15 @@ class MonitorService:
             if fp and fp != prev:
                 if pinned is None:
                     continue
-                await self._push_pinned_comment_update(
-                    creator=creator,
-                    item=it,
-                    pinned_comment=pinned,
-                )
+                try:
+                    await self._push_pinned_comment_update(
+                        creator=creator,
+                        item=it,
+                        pinned_comment=pinned,
+                    )
+                except PushQuietActive:
+                    self.logger.info("推送静默开始，置顶评论留到结束后再发")
+                    break
                 self.state.set_pinned_comment_fingerprint(creator.uid, dynamic_id, fp)
                 changed = True
                 continue
@@ -1040,6 +1070,42 @@ class MonitorService:
             return False
         return mid == int(creator_uid)
 
+    def _select_comment_poll_candidates(
+        self,
+        items: List[Dict[str, Any]],
+        window_seconds: int,
+        now_ts: float,
+    ) -> List[Dict[str, Any]]:
+        """选出本轮要盯的动态：窗口内优先，不足则用已拉取动态回填。"""
+        max_items = self._COMMENT_POLL_MAX_ITEMS
+        earliest = now_ts - window_seconds
+
+        def _item_id(it: Dict[str, Any]) -> str:
+            return str(it.get("id_str") or it.get("id") or "")
+
+        candidates: List[Dict[str, Any]] = []
+        for it in items:
+            if self._get_comment_thread_info(it) is None:
+                continue
+            ts = self.get_publish_timestamp(it)
+            if ts and ts >= earliest:
+                candidates.append(it)
+                if len(candidates) >= max_items:
+                    return candidates
+
+        seen = {_item_id(it) for it in candidates}
+        for it in items:
+            did = _item_id(it)
+            if not did or did in seen:
+                continue
+            if self._get_comment_thread_info(it) is None:
+                continue
+            candidates.append(it)
+            seen.add(did)
+            if len(candidates) >= max_items:
+                break
+        return candidates
+
     async def _poll_creator_comments(
         self, creator: Creator, items: List[Dict[str, Any]]
     ) -> None:
@@ -1056,15 +1122,9 @@ class MonitorService:
         if now_ts - last_poll_ts < creator.comment_poll_interval_seconds:
             return
 
-        earliest_allowed_timestamp = now_ts - creator.comment_poll_window_seconds
-
-        candidates: List[Dict[str, Any]] = []
-        for it in items:
-            ts = self.get_publish_timestamp(it)
-            if ts and ts >= earliest_allowed_timestamp:
-                candidates.append(it)
-                if len(candidates) >= 5:
-                    break
+        candidates = self._select_comment_poll_candidates(
+            items, creator.comment_poll_window_seconds, now_ts
+        )
 
         if not candidates:
             self.state.set_comment_poll_state(creator.uid, now_ts, video_map)
@@ -1280,6 +1340,11 @@ class MonitorService:
                 comment_section += f"**评论 {idx}:**\n\n{comment_text}\n\n"
 
             if self.feishu_bot:
+                try:
+                    self._ensure_content_push_allowed()
+                except PushQuietActive:
+                    self.logger.info("推送静默开始，评论留到结束后再发")
+                    break
                 await self.feishu_bot.send_card_message(
                     creator.name,
                     "哔哩哔哩",
@@ -1330,6 +1395,7 @@ class MonitorService:
             f"[查看原动态]({url})"
         )
 
+        self._ensure_content_push_allowed()
         await self.feishu_bot.send_card_message(
             creator.name,
             "哔哩哔哩",
@@ -1875,17 +1941,30 @@ class MonitorService:
         # 这里只负责动态派发，避免漏检"博主在老视频下新发评论"。
 
         new_items.reverse()  # 按时间正序派发（旧→新）
-        had_new = False
+        newest_sent = None
+        quiet_stopped = False
         for item in new_items:
             try:
                 await self._process_dynamic_item(item, creator)
-                had_new = True
+                newest_sent = str(item.get("id_str") or item.get("id"))
+            except PushQuietActive:
+                quiet_stopped = True
+                self.logger.info(
+                    f"推送静默开始，{creator.name} 未发送的动态保留到结束后"
+                )
+                break
             except Exception as e:
                 self.logger.error(
                     f"派发 {creator.name} 动态失败: {e}", exc_info=True
                 )
 
-        if had_new:
+        if quiet_stopped:
+            if newest_sent:
+                self.state.set_last_seen(creator.uid, newest_sent)
+                self.state.save()
+            return
+
+        if newest_sent:
             newest_id = items[0].get("id_str") or items[0].get("id")
             if newest_id:
                 self.state.set_last_seen(creator.uid, str(newest_id))
@@ -1916,6 +1995,146 @@ class MonitorService:
             return start <= hour < end
         # 跨午夜，如 23-6
         return hour >= start or hour < end
+
+    @staticmethod
+    def _parse_hhmm(value: str) -> Optional[dt_time]:
+        text = (value or "").strip()
+        if not text or ":" not in text:
+            return None
+        try:
+            hour_str, minute_str = text.split(":", 1)
+            hour, minute = int(hour_str), int(minute_str)
+            if not (0 <= hour <= 23 and 0 <= minute <= 59):
+                return None
+            return dt_time(hour, minute)
+        except (TypeError, ValueError):
+            return None
+
+    def _push_quiet_config_error(self) -> Optional[str]:
+        """开启推送静默但窗口非法时返回原因。未开启则返回 None。"""
+        if not self.feed_config.get("enable_push_quiet_hours", False):
+            return None
+        start_raw = str(self.feed_config.get("push_quiet_start", "00:00"))
+        end_raw = str(self.feed_config.get("push_quiet_end", "07:00"))
+        quiet_start = self._parse_hhmm(start_raw)
+        quiet_end = self._parse_hhmm(end_raw)
+        if quiet_start is None or quiet_end is None:
+            return (
+                "推送静默已开启，但时间无效"
+                f"（QUIET_START_TIME={start_raw!r}, QUIET_END_TIME={end_raw!r}）。"
+                "请使用 HH:MM。在修正并重启前暂停拉取与推送，"
+                "避免静默失效后继续发消息。"
+            )
+        if quiet_start == quiet_end:
+            return (
+                f"推送静默起止时间相同（{start_raw}）。"
+                "请设置有效窗口。在修正并重启前暂停拉取与推送。"
+            )
+        return None
+
+    def _log_push_quiet_config(self) -> None:
+        slow_start = self.feed_config.get("quiet_hours_start", 0)
+        slow_end = self.feed_config.get("quiet_hours_end", 6)
+        slow_window = f"{slow_start}:00-{slow_end}:00"
+        if not self.feed_config.get("enable_push_quiet_hours", False):
+            self.logger.info(
+                "推送静默未启用。QUIET_HOURS_*（%s）只放慢轮询，不阻止飞书推送。",
+                slow_window,
+            )
+            return
+        error = self._push_quiet_config_error()
+        if error:
+            self._push_quiet_invalid_logged = True
+            self.logger.error(error)
+            return
+        self.logger.info(
+            "推送静默已启用：%s–%s 暂停拉取与飞书推送。手动 --once 不受影响。"
+            "轮询降频窗口是 %s。",
+            self.feed_config.get("push_quiet_start", "00:00"),
+            self.feed_config.get("push_quiet_end", "07:00"),
+            slow_window,
+        )
+
+    def _is_in_push_quiet_hours(
+        self, now: Optional[datetime] = None
+    ) -> Tuple[bool, Optional[int]]:
+        """推送静默：时段内暂停监控拉取与飞书推送。返回 (是否静默, 距结束的秒数)。
+
+        已开启但时间非法时视为仍在静默中，并返回重试间隔，而不是当作未启用。
+        """
+        feed_config = getattr(self, "feed_config", None) or {}
+        if not feed_config.get("enable_push_quiet_hours", False):
+            return False, None
+        error = self._push_quiet_config_error()
+        if error:
+            if not getattr(self, "_push_quiet_invalid_logged", False):
+                self._push_quiet_invalid_logged = True
+                self.logger.error(error)
+            return True, self._PUSH_QUIET_INVALID_RETRY_SECONDS
+
+        quiet_start = self._parse_hhmm(
+            str(self.feed_config.get("push_quiet_start", "00:00"))
+        )
+        quiet_end = self._parse_hhmm(
+            str(self.feed_config.get("push_quiet_end", "07:00"))
+        )
+        if (
+            quiet_start is None
+            or quiet_end is None
+            or quiet_start == quiet_end
+        ):
+            return True, self._PUSH_QUIET_INVALID_RETRY_SECONDS
+        now = now or datetime.now(self._tz())
+        current_time = now.time().replace(microsecond=0)
+
+        if quiet_start < quiet_end:
+            in_quiet = quiet_start <= current_time < quiet_end
+        else:
+            in_quiet = current_time >= quiet_start or current_time < quiet_end
+
+        if not in_quiet:
+            return False, None
+
+        end_datetime = datetime.combine(now.date(), quiet_end, tzinfo=now.tzinfo)
+        if quiet_end <= current_time and quiet_start > quiet_end:
+            end_datetime += timedelta(days=1)
+        seconds_until_end = int((end_datetime - now).total_seconds())
+        return True, max(0, seconds_until_end)
+
+    def _ensure_content_push_allowed(self) -> None:
+        """发送内容前再判一次。静默中抛出 PushQuietActive。"""
+        in_quiet, _ = self._is_in_push_quiet_hours()
+        if in_quiet:
+            raise PushQuietActive()
+
+    def _scheduler_push_blocked(self, context: str) -> bool:
+        """调度任务遇到静默时跳过本轮，不在任务内睡完整段窗口。"""
+        in_quiet, seconds_until_end = self._is_in_push_quiet_hours()
+        if not in_quiet:
+            self._push_quiet_skip_logged = False
+            return False
+        if not getattr(self, "_push_quiet_skip_logged", False):
+            self._push_quiet_skip_logged = True
+            extra = ""
+            if seconds_until_end is not None:
+                hours = seconds_until_end // 3600
+                minutes = (seconds_until_end % 3600) // 60
+                extra = f"，约 {hours}小时{minutes}分钟后恢复"
+            self.logger.info(f"推送静默时段（{context}）本轮跳过{extra}")
+        return True
+
+    async def _wait_through_push_quiet_hours(self, context: str = "") -> None:
+        """若在推送静默时段，休眠至时段结束（加 30s 缓冲）。"""
+        in_quiet, seconds_until_end = self._is_in_push_quiet_hours()
+        if not in_quiet or seconds_until_end is None:
+            return
+        hours = seconds_until_end // 3600
+        minutes = (seconds_until_end % 3600) // 60
+        label = f"（{context}）" if context else ""
+        self.logger.info(
+            f"推送静默时段{label}，暂停监控约 {hours}小时{minutes}分钟"
+        )
+        await asyncio.sleep(seconds_until_end + 30)
 
     def compute_poll_interval(self, creators: List[Creator]) -> int:
         """根据会话窗口决定本轮轮询周期（秒），纯时间窗口控制。
@@ -2051,14 +2270,23 @@ class MonitorService:
                 self.logger.info(
                     f"补发模式：为 {creator.name} 推送 {len(initial_items)} 条最新动态"
                 )
+                sent_items: List[Dict[str, Any]] = []
                 for it in initial_items:
-                    await self._process_dynamic_item(it, creator)
+                    try:
+                        await self._process_dynamic_item(it, creator)
+                    except PushQuietActive:
+                        self.logger.info(
+                            f"推送静默开始，{creator.name} 未发送的动态保留到结束后"
+                        )
+                        break
+                    sent_items.append(it)
 
-                newest_processed = str(
-                    initial_items[-1].get("id_str") or initial_items[-1].get("id")
-                )
-                self.state.set_last_seen(creator.uid, newest_processed)
-                self.state.save()
+                if sent_items:
+                    newest_processed = str(
+                        sent_items[-1].get("id_str") or sent_items[-1].get("id")
+                    )
+                    self.state.set_last_seen(creator.uid, newest_processed)
+                    self.state.save()
             else:
                 newest_id = items[0].get("id_str") or items[0].get("id")
                 if newest_id:
@@ -2116,11 +2344,24 @@ class MonitorService:
 
         self.logger.info(f"Found {len(new_items)} new dynamics for {creator.name}")
 
+        sent_items = []
         for it in new_items:
-            await self._process_dynamic_item(it, creator)
+            try:
+                await self._process_dynamic_item(it, creator)
+            except PushQuietActive:
+                self.logger.info(
+                    f"推送静默开始，{creator.name} 未发送的动态保留到结束后"
+                )
+                break
+            sent_items.append(it)
 
-        # 更新last_seen
-        newest_processed = str(new_items[-1].get("id_str") or new_items[-1].get("id"))
+        if not sent_items:
+            return
+
+        # 更新last_seen（只推进到已发送的最后一条）
+        newest_processed = str(
+            sent_items[-1].get("id_str") or sent_items[-1].get("id")
+        )
         self.state.set_last_seen(creator.uid, newest_processed)
         self.state.save()
 
@@ -2128,6 +2369,7 @@ class MonitorService:
         self, item: Dict[str, Any], creator: Creator
     ) -> None:
         """处理单个动态项"""
+        self._ensure_content_push_allowed()
         did = str(item.get("id_str") or item.get("id"))
         url = self.DYNAMIC_PC_URL.format(dynamic_id=did)
         vinfo = self.extract_video_info(item)
@@ -2162,13 +2404,17 @@ class MonitorService:
         summary_markdown = None
         summary_source = "subtitle"
         knowledge_doc_url = None
+        queued_entry = None
         try:
             if self.summarizer is not None:
                 # 延迟总结：复盘/总结类视频先发通知，AI 总结进按小时批量队列
                 if getattr(creator, "summarize_mode", "immediate") == "deferred":
-                    self._summary_queue.append(
-                        {"creator": creator, "item": item, "video_url": video_url}
-                    )
+                    queued_entry = {
+                        "creator": creator,
+                        "item": item,
+                        "video_url": video_url,
+                    }
+                    self._summary_queue.append(queued_entry)
                     self.logger.info(
                         f"{creator.name}: 视频已加入延迟总结队列（{len(self._summary_queue)} 待处理）"
                     )
@@ -2234,6 +2480,15 @@ class MonitorService:
 
         # 发送到飞书
         if self.feishu_bot:
+            try:
+                self._ensure_content_push_allowed()
+            except PushQuietActive:
+                if queued_entry is not None:
+                    try:
+                        self._summary_queue.remove(queued_entry)
+                    except ValueError:
+                        pass
+                raise
             await self.feishu_bot.send_card_message(
                 creator.name,
                 "哔哩哔哩",
@@ -2335,6 +2590,7 @@ class MonitorService:
 
         # 发送到飞书
         if self.feishu_bot:
+            self._ensure_content_push_allowed()
             await self.feishu_bot.send_card_message(
                 creator.name,
                 "哔哩哔哩",
@@ -2348,6 +2604,7 @@ class MonitorService:
         """监控单个创作者的独立任务"""
         while True:
             try:
+                await self._wait_through_push_quiet_hours(creator.name)
                 self.logger.info(
                     f"开始检查创作者 {creator.name} (UID: {creator.uid}) 的动态"
                 )
@@ -2437,6 +2694,8 @@ class MonitorService:
                 return
 
             async def _run_creator_job(c: Creator) -> None:
+                if self._scheduler_push_blocked(c.name):
+                    return
                 await self.process_creator(c)
 
             def _setup_creator_jobs(
@@ -2602,7 +2861,12 @@ class MonitorService:
         async def _aggregated_loop() -> None:
             while True:
                 try:
+                    await self._wait_through_push_quiet_hours("聚合流")
+                    if self._is_in_push_quiet_hours()[0]:
+                        continue
                     await self.process_aggregated_feed(holder["creators"])
+                except PushQuietActive:
+                    self.logger.info("推送静默开始，本轮剩余动态留到结束后再发")
                 except Exception as e:
                     self.logger.error(
                         f"聚合流轮询异常: {e}", exc_info=True
@@ -2708,6 +2972,9 @@ class MonitorService:
         base_interval = int(self.feed_config.get("comment_loop_seconds", 600))
         while True:
             try:
+                await self._wait_through_push_quiet_hours("评论轮询")
+                if self._is_in_push_quiet_hours()[0]:
+                    continue
                 comment_creators = [
                     c for c in holder["creators"] if c.enable_comments
                 ]
@@ -2733,12 +3000,14 @@ class MonitorService:
 
     async def _drain_summary_queue(self) -> None:
         """消费延迟总结队列：对 summarize_mode=deferred 的视频做 AI 总结并补发。"""
+        if self._scheduler_push_blocked("延迟总结"):
+            return
         if not self._summary_queue:
             return
         batch = self._summary_queue[:]
         self._summary_queue.clear()
         self.logger.info(f"延迟总结队列开始处理：{len(batch)} 个视频")
-        for entry in batch:
+        for index, entry in enumerate(batch):
             creator = entry["creator"]
             item = entry["item"]
             video_url = entry["video_url"]
@@ -2751,6 +3020,10 @@ class MonitorService:
                 await self._process_video_dynamic_immediate(
                     item, creator, video_url, title, url
                 )
+            except PushQuietActive:
+                self._summary_queue[0:0] = batch[index:] + self._summary_queue
+                self.logger.info("推送静默开始，延迟总结剩余项留在队列")
+                return
             except Exception as e:
                 self.logger.error(
                     f"延迟总结失败 {creator.name}: {e}", exc_info=True

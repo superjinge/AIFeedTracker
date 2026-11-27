@@ -166,6 +166,10 @@ def load_feed_config() -> dict:
         # 深夜时段（24h 制，quiet 周期生效）
         "quiet_hours_start": _get_env_int("QUIET_HOURS_START", 0),
         "quiet_hours_end": _get_env_int("QUIET_HOURS_END", 6),
+        # 推送静默：时段内暂停拉取/处理（不推飞书），与上方「慢轮询」独立
+        "enable_push_quiet_hours": _get_env_bool("ENABLE_QUIET_HOURS", False),
+        "push_quiet_start": _get_env_str("QUIET_START_TIME", "00:00"),
+        "push_quiet_end": _get_env_str("QUIET_END_TIME", "07:00"),
     }
 
 
@@ -243,6 +247,19 @@ def apply_bilibili_config(values: dict) -> None:
         BILIBILI_CONFIG[str(key)] = str(value)
 
 
+def credential_overlay_from_auth_data(auth_data: dict) -> dict:
+    """只接受带 SESSDATA 的完整登录包覆盖运行时凭证。
+
+    auth.json 里若只有 ac_time_value / refresh_token，覆盖会让 refresh_token
+    和当前 Cookie 错配：刷新接口失败，但动态接口仍然可用。
+    """
+    if not isinstance(auth_data, dict):
+        return {}
+    if not auth_data.get("SESSDATA"):
+        return {}
+    return auth_data
+
+
 def _load_bilibili_auth_data(path: Path) -> dict:
     if not path.exists():
         return {}
@@ -255,8 +272,9 @@ def _load_bilibili_auth_data(path: Path) -> dict:
 
 _AUTH_DATA_PATH = project_root / "data" / "bilibili_auth.json"
 _AUTH_DATA = _load_bilibili_auth_data(_AUTH_DATA_PATH)
-if _AUTH_DATA:
-    apply_bilibili_config(_AUTH_DATA)
+_AUTH_OVERLAY = credential_overlay_from_auth_data(_AUTH_DATA)
+if _AUTH_OVERLAY:
+    apply_bilibili_config(_AUTH_OVERLAY)
 
 
 def get_config_status() -> dict:

@@ -2,6 +2,7 @@
 """聚合流 + 限流器 + 分层延迟的单元测试（档位 A + C）。"""
 
 import asyncio
+import logging
 import unittest
 from datetime import datetime
 from unittest.mock import AsyncMock, patch
@@ -14,6 +15,7 @@ from services.bilibili_rate_limiter import (
 from services.monitor import (
     Creator,
     MonitorService,
+    PushQuietActive,
     _match_session_window,
     _parse_dow_token,
 )
@@ -69,6 +71,117 @@ class TestExtractAuthorMid(unittest.TestCase):
     def test_extract_mid_missing(self):
         self.assertIsNone(MonitorService._extract_author_mid({"modules": {}}))
         self.assertIsNone(MonitorService._extract_author_mid({}))
+
+
+class TestPushQuietHours(unittest.TestCase):
+    def setUp(self):
+        self.svc = MonitorService.__new__(MonitorService)
+        self.svc.feed_config = {
+            "enable_push_quiet_hours": True,
+            "push_quiet_start": "00:00",
+            "push_quiet_end": "07:00",
+        }
+        self.tz = ZoneInfo("Asia/Shanghai")
+        self.svc._SCHEDULER_TIMEZONE = "Asia/Shanghai"
+        self.svc.logger = logging.getLogger("test.pushquiet")
+
+    def test_disabled_when_flag_off(self):
+        self.svc.feed_config["enable_push_quiet_hours"] = False
+        now = datetime(2026, 6, 23, 3, 0, tzinfo=self.tz)
+        in_quiet, seconds = self.svc._is_in_push_quiet_hours(now)
+        self.assertFalse(in_quiet)
+        self.assertIsNone(seconds)
+
+    def test_inside_same_day_window(self):
+        now = datetime(2026, 6, 23, 3, 0, tzinfo=self.tz)
+        in_quiet, seconds = self.svc._is_in_push_quiet_hours(now)
+        self.assertTrue(in_quiet)
+        self.assertEqual(seconds, 4 * 3600)
+
+    def test_outside_window(self):
+        now = datetime(2026, 6, 23, 10, 0, tzinfo=self.tz)
+        in_quiet, seconds = self.svc._is_in_push_quiet_hours(now)
+        self.assertFalse(in_quiet)
+
+    def test_window_end_is_exclusive(self):
+        now = datetime(2026, 6, 23, 7, 0, tzinfo=self.tz)
+        in_quiet, seconds = self.svc._is_in_push_quiet_hours(now)
+        self.assertFalse(in_quiet)
+        self.assertIsNone(seconds)
+
+    def test_cross_midnight_window(self):
+        self.svc.feed_config["push_quiet_start"] = "22:00"
+        self.svc.feed_config["push_quiet_end"] = "07:00"
+        now = datetime(2026, 6, 23, 23, 30, tzinfo=self.tz)
+        in_quiet, seconds = self.svc._is_in_push_quiet_hours(now)
+        self.assertTrue(in_quiet)
+        self.assertEqual(seconds, 7 * 3600 + 30 * 60)
+
+    def test_cross_midnight_morning(self):
+        self.svc.feed_config["push_quiet_start"] = "22:00"
+        self.svc.feed_config["push_quiet_end"] = "07:00"
+        now = datetime(2026, 6, 23, 3, 0, tzinfo=self.tz)
+        in_quiet, seconds = self.svc._is_in_push_quiet_hours(now)
+        self.assertTrue(in_quiet)
+        self.assertEqual(seconds, 4 * 3600)
+
+    def test_invalid_time_pauses_instead_of_disabling(self):
+        self.svc.feed_config["push_quiet_end"] = "07:00:00"
+        now = datetime(2026, 6, 23, 10, 0, tzinfo=self.tz)
+        with self.assertLogs("test.pushquiet", level="ERROR") as logs:
+            in_quiet, seconds = self.svc._is_in_push_quiet_hours(now)
+        self.assertTrue(in_quiet)
+        self.assertEqual(seconds, MonitorService._PUSH_QUIET_INVALID_RETRY_SECONDS)
+        self.assertTrue(any("HH:MM" in message for message in logs.output))
+
+    def test_same_start_and_end_is_config_error(self):
+        self.svc.feed_config["push_quiet_start"] = "08:00"
+        self.svc.feed_config["push_quiet_end"] = "08:00"
+        now = datetime(2026, 6, 23, 10, 0, tzinfo=self.tz)
+        with self.assertLogs("test.pushquiet", level="ERROR"):
+            in_quiet, seconds = self.svc._is_in_push_quiet_hours(now)
+        self.assertTrue(in_quiet)
+        self.assertEqual(seconds, MonitorService._PUSH_QUIET_INVALID_RETRY_SECONDS)
+
+
+class TestPushQuietDispatch(unittest.IsolatedAsyncioTestCase):
+    async def test_wait_sleeps_until_end_plus_buffer(self):
+        svc = MonitorService.__new__(MonitorService)
+        svc.logger = logging.getLogger("test.pushquiet.wait")
+        with patch.object(svc, "_is_in_push_quiet_hours", return_value=(True, 100)):
+            with patch(
+                "services.monitor.asyncio.sleep", new_callable=AsyncMock
+            ) as sleep:
+                await svc._wait_through_push_quiet_hours("聚合流")
+        sleep.assert_awaited_once_with(130)
+
+    async def test_dispatch_does_not_advance_last_seen_when_blocked(self):
+        svc = MonitorService.__new__(MonitorService)
+        svc.logger = logging.getLogger("test.pushquiet.dispatch")
+
+        class _State:
+            def __init__(self):
+                self.seen = {"1": "10"}
+
+            def get_last_seen(self, uid):
+                return self.seen.get(str(uid))
+
+            def set_last_seen(self, uid, dynamic_id):
+                self.seen[str(uid)] = dynamic_id
+
+            def save(self):
+                return None
+
+        svc.state = _State()
+
+        async def _blocked(item, creator):
+            raise PushQuietActive()
+
+        svc._process_dynamic_item = _blocked
+        creator = Creator(uid=1, name="a")
+        items = [_make_item(12, 1), _make_item(11, 1), _make_item(10, 1)]
+        await svc._dispatch_creator_items(creator, items)
+        self.assertEqual(svc.state.seen["1"], "10")
 
 
 class TestComputePollInterval(unittest.IsolatedAsyncioTestCase):

@@ -372,6 +372,27 @@ class _FakeCredentialNeedRefresh:
         self.ac_time_value = "new_ac"
 
 
+class _FakeCredentialRefreshFails:
+    def __init__(self, valid=True, fail_on="refresh"):
+        self.valid = valid
+        self.fail_on = fail_on
+        self.check_valid_calls = 0
+
+    async def check_refresh(self):
+        if self.fail_on == "check_refresh":
+            raise RuntimeError("检查刷新失败")
+        return True
+
+    async def refresh(self):
+        raise RuntimeError("刷新 Cookies 失败")
+
+    async def check_valid(self):
+        self.check_valid_calls += 1
+        if self.valid == "raise":
+            raise RuntimeError("有效性检查失败")
+        return bool(self.valid)
+
+
 class TestMonitorQrNotification(unittest.IsolatedAsyncioTestCase):
     def _build_monitor(self, hour):
         monitor = MonitorService.__new__(MonitorService)
@@ -424,6 +445,46 @@ class TestMonitorQrNotification(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(monitor.auth.credential_updates), 1)
         self.assertEqual(monitor.auth.credential_updates[0]["SESSDATA"], "new_sess")
         self.assertEqual(monitor.auth.credential_updates[0]["bili_jct"], "new_jct")
+
+    async def test_refresh_failure_skips_qr_when_login_still_valid(self):
+        monitor = self._build_monitor(hour=10)
+        monitor._last_credential_refresh = 0
+        monitor.credential = _FakeCredentialRefreshFails(valid=True)
+
+        ok = await monitor._check_and_refresh_credential()
+
+        self.assertTrue(ok)
+        self.assertEqual(monitor.credential.check_valid_calls, 1)
+        self.assertEqual(monitor.auth.start_count, 0)
+        self.assertEqual(len(monitor.feishu_bot.notifications), 0)
+        self.assertIsNone(monitor.auth.get_qr_pending_notify_reason())
+        self.assertGreater(monitor._last_credential_refresh, 0)
+
+    async def test_refresh_failure_notifies_qr_when_login_invalid(self):
+        monitor = self._build_monitor(hour=10)
+        monitor._last_credential_refresh = 0
+        monitor.credential = _FakeCredentialRefreshFails(valid=False)
+
+        ok = await monitor._check_and_refresh_credential()
+
+        self.assertFalse(ok)
+        self.assertEqual(monitor.credential.check_valid_calls, 1)
+        self.assertEqual(monitor.auth.start_count, 1)
+        self.assertEqual(len(monitor.feishu_bot.notifications), 1)
+        self.assertEqual(monitor.feishu_bot.notifications[0][1], "B站登录过期，需要扫码")
+
+    async def test_check_refresh_failure_skips_qr_when_login_still_valid(self):
+        monitor = self._build_monitor(hour=10)
+        monitor._last_credential_refresh = 0
+        monitor.credential = _FakeCredentialRefreshFails(
+            valid=True, fail_on="check_refresh"
+        )
+
+        ok = await monitor._check_and_refresh_credential()
+
+        self.assertTrue(ok)
+        self.assertEqual(monitor.auth.start_count, 0)
+        self.assertEqual(len(monitor.feishu_bot.notifications), 0)
 
 
 class TestMonitorDynamicSendPath(unittest.IsolatedAsyncioTestCase):
