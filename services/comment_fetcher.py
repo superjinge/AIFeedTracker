@@ -38,7 +38,9 @@ class CommentFetcher:
         self.rate_limiter = rate_limiter
         self.logger = logging.getLogger(f"{__name__}.{self.__class__.__name__}")
 
-    async def _guarded_get_comments(self, **kwargs):
+    async def _guarded_get_comments(
+        self, *, raise_on_circuit_open: bool = False, **kwargs
+    ):
         """在限流器保护下调用 comment.get_comments（限流器缺失时直接调用）。"""
         from bilibili_api import comment as comment_mod
 
@@ -52,6 +54,8 @@ class CommentFetcher:
             self.rate_limiter.record_success("comments")
             return data
         except CircuitOpenError:
+            if raise_on_circuit_open:
+                raise
             self.logger.warning("评论接口熔断中，跳过本次获取")
             return {"replies": [], "hots": [], "upper": {}}
         except Exception as e:
@@ -653,6 +657,7 @@ class CommentFetcher:
         """
 
         comment_data = await self._guarded_get_comments(
+            raise_on_circuit_open=True,
             oid=oid,
             type_=type_,
             page_index=1,

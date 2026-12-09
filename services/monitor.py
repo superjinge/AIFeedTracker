@@ -1041,58 +1041,69 @@ class MonitorService:
             return
 
         changed = False
-
-        for it in candidates:
-            dynamic_id = str(it.get("id_str") or it.get("id"))
-            if not dynamic_id:
-                continue
-
-            thread = self._get_comment_thread_info(it)
-            if thread is None:
-                continue
-
-            oid, resource = thread
-            pinned = await self.comment_fetcher.fetch_upper_pinned_comment(
-                oid=oid, type_=resource
-            )
-            fp = self._pinned_comment_fingerprint(pinned)
-            prev = self.state.get_pinned_comment_fingerprint(creator.uid, dynamic_id)
-
-            # 首次见到该动态：只初始化，不推送（避免重启刷屏）
-            if prev is None:
-                self.state.set_pinned_comment_fingerprint(creator.uid, dynamic_id, fp)
-                changed = True
-                continue
-
-            # 出现新的置顶评论：prev 为空，fp 非空；或 rpid 发生变化
-            if fp and fp != prev:
-                if pinned is None:
+        try:
+            for it in candidates:
+                dynamic_id = str(it.get("id_str") or it.get("id"))
+                if not dynamic_id:
                     continue
+
+                thread = self._get_comment_thread_info(it)
+                if thread is None:
+                    continue
+
+                oid, resource = thread
                 try:
-                    sent = await self._push_pinned_comment_update(
-                        creator=creator,
-                        item=it,
-                        pinned_comment=pinned,
+                    pinned = await self.comment_fetcher.fetch_upper_pinned_comment(
+                        oid=oid, type_=resource
                     )
-                except PushQuietActive:
-                    self.logger.info("推送静默开始，置顶评论留到结束后再发")
-                    break
-                if sent is False:
+                except CircuitOpenError as e:
                     self.logger.warning(
-                        f"{creator.name} 置顶评论推送失败，保留指纹等待下次重试"
+                        f"{creator.name} 置顶评论检查跳过（评论接口熔断中）：{e}"
                     )
+                    break
+
+                fp = self._pinned_comment_fingerprint(pinned)
+                prev = self.state.get_pinned_comment_fingerprint(
+                    creator.uid, dynamic_id
+                )
+
+                # 首次见到该动态：只初始化，不推送（避免重启刷屏）
+                if prev is None:
+                    self.state.set_pinned_comment_fingerprint(
+                        creator.uid, dynamic_id, fp
+                    )
+                    changed = True
                     continue
-                self.state.set_pinned_comment_fingerprint(creator.uid, dynamic_id, fp)
-                changed = True
-                continue
 
-            # 置顶被取消/清空：只更新状态，不推送
-            if (not fp) and fp != prev:
-                self.state.set_pinned_comment_fingerprint(creator.uid, dynamic_id, fp)
-                changed = True
+                # 出现新的置顶评论：prev 为空，fp 非空；或 rpid 发生变化
+                if fp and fp != prev:
+                    if pinned is None:
+                        continue
+                    try:
+                        sent = await self._push_pinned_comment_update(
+                            creator=creator,
+                            item=it,
+                            pinned_comment=pinned,
+                        )
+                    except PushQuietActive:
+                        self.logger.info("推送静默开始，置顶评论留到结束后再发")
+                        break
+                    if sent is False:
+                        self.logger.warning(
+                            f"{creator.name} 置顶评论推送失败，保留指纹等待下次重试"
+                        )
+                        continue
+                    self.state.set_pinned_comment_fingerprint(
+                        creator.uid, dynamic_id, fp
+                    )
+                    changed = True
+                    continue
 
-        if changed:
-            self.state.save()
+                # 置顶为空时保留上一次已记录的指纹，避免偶发空/降级回包清空指纹导致重复推送；
+                # 后续若更换为新 rpid，fp != prev 仍会正常触发推送。
+        finally:
+            if changed:
+                self.state.save()
 
     @staticmethod
     def _format_comment_poll_key(oid: int, type_: CommentResourceType) -> str:
